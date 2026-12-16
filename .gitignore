@@ -1,0 +1,9 @@
+/target
+/data
+*.log
+*.png
+*.jpg
+*.jpeg
+*.exe
+*.pdb
+shot.png
