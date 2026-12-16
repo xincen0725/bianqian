@@ -113,7 +113,7 @@ impl MainUi {
         unsafe {
             // 搜索框（placeholder 提示）
             self.search = w::CreateWindowExW(
-                w::WS_EX_CLIENTEDGE,
+                0,
                 w::w("EDIT").as_ptr(),
                 std::ptr::null(),
                 w::WS_CHILD | w::WS_VISIBLE | w::WS_TABSTOP | w::ES_LEFT,
@@ -128,7 +128,7 @@ impl MainUi {
 
             // 便签列表（主窗口自绘）
             self.list = w::CreateWindowExW(
-                w::WS_EX_CLIENTEDGE,
+                0,
                 w::w("LISTBOX").as_ptr(),
                 std::ptr::null(),
                 w::WS_CHILD | w::WS_VISIBLE | w::LBS_NOTIFY | w::LBS_OWNERDRAWFIXED | w::LBS_NOINTEGRALHEIGHT | w::WS_VSCROLL,
@@ -158,7 +158,7 @@ impl MainUi {
                 0,
                 w::w("EDIT").as_ptr(),
                 std::ptr::null(),
-                w::WS_CHILD | w::WS_VISIBLE | w::WS_TABSTOP | w::WS_VSCROLL | w::ES_MULTILINE | w::WS_BORDER | w::ES_LEFT | w::ES_WANTRETURN,
+                w::WS_CHILD | w::WS_VISIBLE | w::WS_TABSTOP | w::WS_VSCROLL | w::ES_MULTILINE | w::ES_LEFT | w::ES_WANTRETURN,
                 0, 0, 10, 10,
                 hwnd,
                 C::ID_EDIT as *mut std::ffi::c_void,
@@ -209,7 +209,7 @@ impl MainUi {
             let ed_w = (rc.w() - ed_x).max(120);
 
             // 搜索框
-            w::MoveWindow(self.search, 6, TOOLBAR_H + 2, list_w - 12, SEARCH_H, 1);
+            w::MoveWindow(self.search, 8, TOOLBAR_H + 4, list_w - 16, SEARCH_H, 1);
             // 列表
             w::MoveWindow(
                 self.list,
@@ -237,8 +237,8 @@ impl MainUi {
                 w::ShowWindow(self.edit, w::SW_SHOW);
                 w::MoveWindow(self.edit, ed_x, TOOLBAR_H, ed_w, (rc.h() - TOOLBAR_H - STATUS_H).max(80), 1);
             }
-            // 状态栏
-            w::MoveWindow(self.status, 0, rc.h() - STATUS_H, rc.w(), STATUS_H, 1);
+            // 状态栏（内缩留白，避免文字贴边）
+            w::MoveWindow(self.status, 12, rc.h() - STATUS_H, (rc.w() - 24).max(0), STATUS_H, 1);
         }
     }
 

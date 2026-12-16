@@ -1,9 +1,14 @@
 // GDI 绘制：现代扁平风格
 // 设计语言：白底卡片、浅灰暖背景、蓝色强调、圆角徽标、克制的分隔线
+// 注意：GDI COLORREF 字节序为 0x00BBGGRR，所有颜色统一走 rgb() 生成
 use crate::app;
 use crate::controls as C;
 use crate::mdview::Block;
 use crate::winapi_glue as w;
+
+const WHITE: u32 = C::rgb(255, 255, 255);
+const DIVIDER: u32 = C::rgb(236, 239, 243);
+const QUOTE_BAR: u32 = C::rgb(170, 190, 214);
 
 pub fn set_font(hdc: w::HDC, hfont: w::HFONT) {
     unsafe {
@@ -91,25 +96,25 @@ pub struct ToolbarHit {
 /// 工具栏按钮定义：标签 → 语义
 pub fn toolbar_labels() -> [(&'static str, crate::controls::ButtonKind); 9] {
     [
-        ("＋ 新建 md", crate::controls::ButtonKind::NewMd),
-        ("＋ 新建 txt", crate::controls::ButtonKind::NewTxt),
-        ("🗑 删除", crate::controls::ButtonKind::Delete),
-        ("📌 置顶", crate::controls::ButtonKind::Pin),
-        ("◐ 颜色", crate::controls::ButtonKind::Color),
-        ("👁 预览", crate::controls::ButtonKind::Preview),
-        ("✎ 重命名", crate::controls::ButtonKind::Rename),
-        ("⇩ 导出", crate::controls::ButtonKind::Export),
-        ("⇧ 导入", crate::controls::ButtonKind::Import),
+        ("+ 新建 md", crate::controls::ButtonKind::NewMd),
+        ("+ 新建 txt", crate::controls::ButtonKind::NewTxt),
+        ("删除", crate::controls::ButtonKind::Delete),
+        ("置顶", crate::controls::ButtonKind::Pin),
+        ("颜色", crate::controls::ButtonKind::Color),
+        ("预览", crate::controls::ButtonKind::Preview),
+        ("重命名", crate::controls::ButtonKind::Rename),
+        ("导出", crate::controls::ButtonKind::Export),
+        ("导入", crate::controls::ButtonKind::Import),
     ]
 }
 
 pub fn draw_toolbar(hdc: w::HDC, rc: &w::RECT, hover: i32, pressed: i32) -> ToolbarHit {
     // 白底
-    fill(hdc, rc, brush_of(0x00FFFFFF));
+    fill(hdc, rc, brush_of(WHITE));
     // 底部 1px 分隔阴影线
     let mut line = *rc;
     line.top = line.bottom - 1;
-    fill(hdc, &line, brush_of(0x00E4E4E0));
+    fill(hdc, &line, brush_of(C::C_BORDER));
 
     let labels = toolbar_labels();
     let mut x = 10i32;
@@ -121,12 +126,12 @@ pub fn draw_toolbar(hdc: w::HDC, rc: &w::RECT, hover: i32, pressed: i32) -> Tool
             let mut sep = *rc;
             sep.left = x - 2;
             sep.right = x;
-            sep.top = 10;
-            sep.bottom = rc.bottom - 10;
-            fill(hdc, &sep, brush_of(0x00E8E8E4));
+            sep.top = 9;
+            sep.bottom = rc.bottom - 9;
+            fill(hdc, &sep, brush_of(C::C_BORDER));
         }
         let tw = measure(hdc, C::font_ui(), label);
-        let bw = (tw + 22).max(56);
+        let bw = (tw + 20).max(56);
         let mut b = w::RECT {
             left: x,
             top: 8,
@@ -136,18 +141,30 @@ pub fn draw_toolbar(hdc: w::HDC, rc: &w::RECT, hover: i32, pressed: i32) -> Tool
         let is_pressed = pressed == i as i32;
         let is_hover = hover == i as i32 && pressed < 0;
         if is_pressed {
-            round_rect(hdc, &b, 6, 0x00E3EAF3, 0x00C8D2DC);
+            round_rect(hdc, &b, 8, C::C_ACCENT_BG, C::C_ACCENT_BORDER);
         } else if is_hover {
-            round_rect(hdc, &b, 6, 0x00EEF2F7, 0x00DCE4EC);
+            round_rect(hdc, &b, 8, C::C_HOVER, C::C_ACCENT_BORDER);
         } else {
-            round_rect(hdc, &b, 6, 0x00FAFAF8, 0x00EEEEEA);
+            round_rect(hdc, &b, 8, C::rgb(250, 251, 252), C::C_BORDER);
         }
         // 文字
         if is_pressed {
             b.top += 1;
             b.left += 1;
         }
-        text_rect_font(hdc, C::font_ui(), &b, label, w::DT_CENTER | w::DT_VCENTER | w::DT_SINGLELINE, C::C_TEXT);
+        let fg = if is_pressed || is_hover {
+            C::C_ACCENT_DARK
+        } else {
+            C::C_TEXT
+        };
+        text_rect_font(
+            hdc,
+            C::font_ui(),
+            &b,
+            label,
+            w::DT_CENTER | w::DT_VCENTER | w::DT_SINGLELINE,
+            fg,
+        );
         x += bw + 6;
         edges.push(x);
     }
@@ -156,7 +173,14 @@ pub fn draw_toolbar(hdc: w::HDC, rc: &w::RECT, hover: i32, pressed: i32) -> Tool
     let mut wr = *rc;
     wr.left = x + 8;
     wr.right = rc.right - 12;
-    text_rect_font(hdc, C::font_ui(), &wr, "便签", w::DT_RIGHT | w::DT_VCENTER | w::DT_SINGLELINE, C::C_DIM);
+    text_rect_font(
+        hdc,
+        C::font_ui(),
+        &wr,
+        "便签",
+        w::DT_RIGHT | w::DT_VCENTER | w::DT_SINGLELINE,
+        C::rgb(168, 176, 186),
+    );
 
     ToolbarHit {
         count: labels.len(),
@@ -184,7 +208,7 @@ pub fn toolbar_hit_index(edges: &[i32], x: i32, y: i32, toolbar_rc: &w::RECT) ->
 // ---------------------------------------------------------------
 
 pub fn note_item_height() -> i32 {
-    78
+    96
 }
 
 pub fn draw_note_item(hdc: w::HDC, rc: &w::RECT, idx: usize, selected: bool, hover: bool) {
@@ -195,36 +219,38 @@ pub fn draw_note_item(hdc: w::HDC, rc: &w::RECT, idx: usize, selected: bool, hov
 
     // 底色
     if selected {
-        fill(hdc, rc, brush_of(0x00E8F0FE));
+        fill(hdc, rc, brush_of(C::C_ACCENT_BG));
     } else if hover {
-        fill(hdc, rc, brush_of(0x00F4F6F9));
+        fill(hdc, rc, brush_of(C::C_HOVER));
     } else {
-        fill(hdc, rc, brush_of(0x00FFFFFF));
+        fill(hdc, rc, brush_of(WHITE));
     }
 
-    // 左侧颜色条
-    if note.color >= 0 && note.color < 6 {
+    // 左侧颜色条：选中时用强调蓝加亮
+    let mut strip = *rc;
+    strip.right = strip.left + if selected { 5 } else { 4 };
+    if selected {
+        fill(hdc, &strip, brush_of(C::C_ACCENT));
+    } else if note.color >= 0 && note.color < 6 {
         let c = C::COLOR_PALETTE[note.color as usize];
         let b = brush_of(c);
-        let mut strip = *rc;
-        strip.right = strip.left + 4;
         fill(hdc, &strip, b);
         unsafe {
             w::DeleteObject(b as w::HGDIOBJ);
         }
     }
 
-    let pad = 12i32;
+    let pad = 14i32;
 
-    // 第 1 行：标题（+置顶标记）
+    // 第 1 行：标题（+置顶标记）——矩形给足 24px，杜绝字形半截
     let mut tr = *rc;
     tr.left += pad;
-    tr.top += 10;
+    tr.top += 8;
     tr.right -= pad;
-    tr.bottom = tr.top + 22;
+    tr.bottom = tr.top + 24;
     let mut title = note.title.clone();
     if note.pinned {
-        title = format!("📌 {title}");
+        title = format!("• {title}");
     }
     text_rect_font(
         hdc,
@@ -232,7 +258,7 @@ pub fn draw_note_item(hdc: w::HDC, rc: &w::RECT, idx: usize, selected: bool, hov
         &tr,
         &title,
         w::DT_LEFT | w::DT_SINGLELINE | w::DT_END_ELLIPSIS,
-        if selected { 0x00174EA6 } else { C::C_TEXT },
+        if selected { C::C_ACCENT_DARK } else { C::C_TEXT },
     );
 
     // 第 2 行：标签 pills
@@ -242,111 +268,59 @@ pub fn draw_note_item(hdc: w::HDC, rc: &w::RECT, idx: usize, selected: bool, hov
         for t in note.tags.iter().take(3) {
             let tag_disp = format!("#{t}");
             let tw = measure(hdc, C::font_ui(), &tag_disp);
+            let pw = tw + 16;
             let pill = w::RECT {
                 left: px,
                 top: yy,
-                right: px + tw + 14,
-                bottom: yy + 20,
+                right: px + pw,
+                bottom: yy + 22,
             };
-            if pill.right < rc.right - 8 {
-                round_rect(hdc, &pill, 9, 0x00E8F0FE, 0x00D2E3FC);
-                let mut tr2 = pill;
-                tr2.top += 1;
-                text_rect_font(hdc, C::font_ui(), &tr2, &tag_disp, w::DT_CENTER | w::DT_VCENTER | w::DT_SINGLELINE, 0x001A73E8);
-                px = pill.right + 6;
-            } else {
-                break;
-            }
+            round_rect(hdc, &pill, 5, C::C_ACCENT_BG, C::C_ACCENT_BORDER);
+            let mut pr = pill;
+            pr.left += 7;
+            pr.right -= 7;
+            text_rect_font(
+                hdc,
+                C::font_ui(),
+                &pr,
+                &tag_disp,
+                w::DT_LEFT | w::DT_VCENTER | w::DT_SINGLELINE,
+                C::C_ACCENT_DARK,
+            );
+            px += pw + 6;
         }
-        yy += 24;
-    } else {
-        yy += 4;
+        yy += 26;
     }
 
-    // 第 3 行：摘要
-    let body = crate::io::read_body(note);
-    let snippet = crate::util::snippet(&body, 42);
+    // 第 3 行：摘要（浅灰）——矩形 22px 高
     let mut sr = *rc;
     sr.left += pad;
-    sr.top = yy;
     sr.right -= pad;
-    sr.bottom = rc.bottom - 8;
-    text_rect_font(hdc, C::font_ui(), &sr, &snippet, w::DT_LEFT | w::DT_SINGLELINE | w::DT_END_ELLIPSIS, C::C_DIM);
-
-    // 底部 1px 分隔（非选中）
-    if !selected {
-        let mut ln = *rc;
-        ln.top = ln.bottom - 1;
-        let b = brush_of(0x00EFEFEC);
-        ln.left += pad;
-        ln.right -= pad;
-        fill(hdc, &ln, b);
-        unsafe {
-            w::DeleteObject(b as w::HGDIOBJ);
-        }
-    }
-}
-
-// ---------------------------------------------------------------
-// 标签面板
-// ---------------------------------------------------------------
-
-pub fn draw_tags_panel(hdc: w::HDC, rc: &w::RECT) {
-    // 浅灰底（与列表区区分）
-    fill(hdc, rc, brush_of(0x00F7F7F5));
-
-    // 标题
-    let mut hr = *rc;
-    hr.left += 14;
-    hr.top += 10;
-    hr.bottom = hr.top + 18;
-    text_rect_font(hdc, C::font_ui_bold(), &hr, "标签", w::DT_LEFT | w::DT_VCENTER | w::DT_SINGLELINE, C::C_DIM);
-
-    let mut y = hr.bottom + 6;
-    let tags = app::with(|st| {
-        let mut v: Vec<(String, usize)> = Vec::new();
-        for t in st.all_tags() {
-            let c = st.items.iter().filter(|n| n.tags.contains(&t)).count();
-            v.push((t, c));
-        }
-        v.sort_by(|a, b| b.1.cmp(&a.1));
-        v
-    });
-
-    for (t, c) in &tags {
-        let active = app::with(|st| st.filter == format!("#{t}"));
-        let item = w::RECT {
-            left: rc.left + 6,
-            top: y,
-            right: rc.right - 6,
-            bottom: y + 30,
-        };
-        if active {
-            round_rect(hdc, &item, 6, 0x00E8F0FE, 0x00D2E3FC);
-        } else {
-            fill(hdc, &item, brush_of(0x00FFFFFF));
-        }
-        // 激活竖条
-        if active {
-            let mut bar = item;
-            bar.left += 0;
-            bar.right = bar.left + 3;
-            fill(hdc, &bar, brush_of(0x001A73E8));
-        }
-        let mut tr = item;
-        tr.left += 12;
-        tr.right -= 8;
-        let disp = format!("{t}  {c}");
+    sr.top = yy + 2;
+    sr.bottom = sr.top + 22;
+    let body = crate::io::read_body(note);
+    let summary = body
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.trim_start_matches(|c| c == '-' || c == '*' || c == '>').trim())
+        .unwrap_or("")
+        .to_string();
+    if !summary.is_empty() {
         text_rect_font(
             hdc,
             C::font_ui(),
-            &tr,
-            &disp,
-            w::DT_LEFT | w::DT_VCENTER | w::DT_SINGLELINE,
-            if active { 0x00174EA6 } else { C::C_TEXT },
+            &sr,
+            &summary,
+            w::DT_LEFT | w::DT_SINGLELINE | w::DT_END_ELLIPSIS,
+            C::C_DIM,
         );
-        y += 34;
     }
+
+    // 卡片底部细分隔线
+    let mut div = *rc;
+    div.top = rc.bottom - 1;
+    fill(hdc, &div, brush_of(DIVIDER));
 }
 
 pub fn tag_hit(y: i32, tags_count: usize) -> i32 {
@@ -361,22 +335,96 @@ pub fn tag_hit(y: i32, tags_count: usize) -> i32 {
 }
 
 // ---------------------------------------------------------------
+// 标签面板
+// ---------------------------------------------------------------
+
+pub fn draw_tags_panel(hdc: w::HDC, rc: &w::RECT) {
+    // 微妙底色区分
+    fill(hdc, rc, brush_of(C::C_PANEL));
+    let mut hr = *rc;
+    hr.left += 12;
+    hr.top += 9;
+    hr.right -= 12;
+    hr.bottom = hr.top + 20;
+    text_rect_font(
+        hdc,
+        C::font_ui_bold(),
+        &hr,
+        "标签",
+        w::DT_LEFT | w::DT_VCENTER | w::DT_SINGLELINE,
+        C::C_DIM,
+    );
+
+    let tags = app::with(|st| {
+        let mut v: Vec<(String, usize)> = Vec::new();
+        for t in st.all_tags() {
+            let c = st.items.iter().filter(|n| n.tags.contains(&t) && !n.deleted).count();
+            v.push((t, c));
+        }
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v
+    });
+    for (i, (t, c)) in tags.iter().enumerate() {
+        let top = 34 + i as i32 * 34;
+        let item = w::RECT {
+            left: rc.left + 6,
+            top,
+            right: rc.right - 6,
+            bottom: top + 30,
+        };
+        let active = app::with(|st| st.filter == format!("#{t}"));
+        if active {
+            round_rect(hdc, &item, 5, C::C_ACCENT_BG, C::C_ACCENT_BORDER);
+        } else {
+            round_rect(hdc, &item, 5, WHITE, C::C_BORDER);
+        }
+        if active {
+            let mut bar = item;
+            bar.right = bar.left + 3;
+            fill(hdc, &bar, brush_of(C::C_ACCENT));
+        }
+        let mut tr = item;
+        tr.left += 12;
+        tr.right -= 34;
+        text_rect_font(
+            hdc,
+            C::font_ui(),
+            &tr,
+            t,
+            w::DT_LEFT | w::DT_VCENTER | w::DT_SINGLELINE,
+            if active { C::C_ACCENT_DARK } else { C::C_TEXT },
+        );
+        let mut cr = item;
+        cr.right -= 10;
+        cr.left = cr.right - 24;
+        text_rect_font(
+            hdc,
+            C::font_ui(),
+            &cr,
+            &c.to_string(),
+            w::DT_RIGHT | w::DT_VCENTER | w::DT_SINGLELINE,
+            C::C_DIM,
+        );
+    }
+}
+
+// ---------------------------------------------------------------
 // Markdown 预览
 // ---------------------------------------------------------------
 
 pub fn draw_markdown(hdc: w::HDC, rc: &w::RECT, blocks: &[Block], scroll_y: i32) {
-    fill(hdc, rc, brush_of(0x00FFFFFF));
-    let mut y = rc.top + 10 - scroll_y;
-    let x = rc.left + 14;
-    let content_w = (rc.w() - 28).max(40);
+    fill(hdc, rc, brush_of(WHITE));
+    let mut y = rc.top + 12 - scroll_y;
+    let x = rc.left + 16;
+    let content_w = (rc.w() - 32).max(40);
 
     for b in blocks {
         match b {
             Block::Heading(level, spans) => {
                 let h = match level {
-                    1 => 28,
-                    2 => 24,
-                    _ => 20,
+                    1 => 30,
+                    2 => 25,
+                    _ => 21,
                 };
                 y += 6;
                 let mut r = w::RECT {
@@ -386,7 +434,14 @@ pub fn draw_markdown(hdc: w::HDC, rc: &w::RECT, blocks: &[Block], scroll_y: i32)
                     bottom: y + h,
                 };
                 if r.top < rc.bottom && r.bottom > rc.top {
-                    text_rect_font(hdc, C::font_title(), &r, &flatten(spans), w::DT_LEFT | w::DT_SINGLELINE | w::DT_END_ELLIPSIS, C::C_TEXT);
+                    text_rect_font(
+                        hdc,
+                        C::font_title(),
+                        &r,
+                        &flatten(spans),
+                        w::DT_LEFT | w::DT_SINGLELINE | w::DT_END_ELLIPSIS,
+                        C::C_TEXT,
+                    );
                 }
                 y += h;
             }
@@ -396,7 +451,6 @@ pub fn draw_markdown(hdc: w::HDC, rc: &w::RECT, blocks: &[Block], scroll_y: i32)
             }
             Block::Code(lines, lang) => {
                 y += 4;
-                // 代码块浅底
                 let block_h = lines.len() as i32 * 18 + 10;
                 let mut bg = w::RECT {
                     left: x - 4,
@@ -404,7 +458,7 @@ pub fn draw_markdown(hdc: w::HDC, rc: &w::RECT, blocks: &[Block], scroll_y: i32)
                     right: x + content_w + 4,
                     bottom: y + block_h,
                 };
-                round_rect(hdc, &bg, 5, 0x00F6F6F4, 0x00ECECE8);
+                round_rect(hdc, &bg, 5, C::C_CODE_BG, C::C_BORDER);
                 for (i, l) in lines.iter().enumerate() {
                     let lh = 18;
                     let mut r = w::RECT {
@@ -419,7 +473,14 @@ pub fn draw_markdown(hdc: w::HDC, rc: &w::RECT, blocks: &[Block], scroll_y: i32)
                         } else {
                             l.clone()
                         };
-                        text_rect_font(hdc, C::font_edit(), &r, &disp, w::DT_LEFT | w::DT_SINGLELINE | w::DT_END_ELLIPSIS, C::C_DIM);
+                        text_rect_font(
+                            hdc,
+                            C::font_edit(),
+                            &r,
+                            &disp,
+                            w::DT_LEFT | w::DT_SINGLELINE | w::DT_END_ELLIPSIS,
+                            C::C_DIM,
+                        );
                     }
                 }
                 y += block_h + 8;
@@ -432,7 +493,7 @@ pub fn draw_markdown(hdc: w::HDC, rc: &w::RECT, blocks: &[Block], scroll_y: i32)
                         right: x + 3,
                         bottom: y + 18,
                     };
-                    fill(hdc, &bar, brush_of(0x00C8C8C8));
+                    fill(hdc, &bar, brush_of(QUOTE_BAR));
                     y = draw_spans(hdc, g, x + 12, y, content_w - 12, rc, C::C_DIM);
                 }
                 y += 8;
@@ -447,7 +508,7 @@ pub fn draw_markdown(hdc: w::HDC, rc: &w::RECT, blocks: &[Block], scroll_y: i32)
                         bottom: y + 18,
                     };
                     if r.top < rc.bottom && r.bottom > rc.top {
-                        text_rect_font(hdc, C::font_ui(), &r, "•", w::DT_LEFT | w::DT_SINGLELINE, C::C_DIM);
+                        text_rect_font(hdc, C::font_ui(), &r, "•", w::DT_LEFT | w::DT_SINGLELINE, C::C_ACCENT);
                     }
                     y = draw_spans(hdc, spans, x + ind + 16, y, content_w - ind - 16, rc, C::C_TEXT);
                 }
@@ -461,7 +522,7 @@ pub fn draw_markdown(hdc: w::HDC, rc: &w::RECT, blocks: &[Block], scroll_y: i32)
                     right: x + content_w,
                     bottom: y + 1,
                 };
-                fill(hdc, &r, brush_of(0x00E0E0DC));
+                fill(hdc, &r, brush_of(C::C_BORDER));
                 y += 10;
             }
         }
@@ -487,7 +548,7 @@ fn draw_spans(
             crate::mdview::Span::Text(t) => (t.clone(), default_color, C::font_ui()),
             crate::mdview::Span::Bold(t) => (t.clone(), default_color, C::font_ui_bold()),
             crate::mdview::Span::Italic(t) => (t.clone(), C::C_DIM, C::font_ui()),
-            crate::mdview::Span::Code(t) => (t.clone(), 0x00174EA6, C::font_edit()),
+            crate::mdview::Span::Code(t) => (t.clone(), C::C_ACCENT_DARK, C::font_edit()),
             crate::mdview::Span::Link(t, url) => {
                 let mut r = w::RECT {
                     left: x + line_width,
@@ -496,7 +557,7 @@ fn draw_spans(
                     bottom: yy + lh,
                 };
                 let disp = format!("{t}");
-                text_rect_font(hdc, C::font_ui(), &r, &disp, w::DT_LEFT | w::DT_SINGLELINE | w::DT_END_ELLIPSIS, 0x001A73E8);
+                text_rect_font(hdc, C::font_ui(), &r, &disp, w::DT_LEFT | w::DT_SINGLELINE | w::DT_END_ELLIPSIS, C::C_ACCENT);
                 line_width += measure(hdc, C::font_ui(), &disp);
                 let _ = url;
                 continue;

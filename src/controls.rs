@@ -35,29 +35,39 @@ pub const WM_MAYBE_TITLE: u32 = w::WM_APP + 5;
 
 pub const TIMER_AUTOSAVE: usize = 1;
 
-// 共享颜色画刷索引
-pub const COLOR_PALETTE: [u32; 6] = [
-    0x00D4E8FF, // 淡蓝
-    0x00D0F4D0, // 淡绿
-    0x00E6E0FF, // 淡紫
-    0x00FFF4CC, // 淡黄
-    0x00FFE0E0, // 淡红
-    0x00EAEAEA, // 灰
-];
-
-/// RGB 宏：红绿蓝（低字节 R）
+/// RGB 宏：红绿蓝（低字节 R，GDI COLORREF 为 0x00BBGGRR）
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
 }
 
+// 共享颜色画刷索引（调色板统一走 rgb()，避免手写 0x00BBGGRR 错位）
+pub const COLOR_PALETTE: [u32; 6] = [
+    rgb(212, 232, 255), // 淡蓝
+    rgb(208, 244, 208), // 淡绿
+    rgb(230, 224, 255), // 淡紫
+    rgb(255, 244, 204), // 淡黄
+    rgb(255, 224, 224), // 淡红
+    rgb(234, 234, 234), // 灰
+];
+
 // 主界面颜色
-pub const C_BG: u32 = rgb(248, 248, 246);
-pub const C_TOOLBAR: u32 = rgb(226, 226, 222);
+pub const C_BG: u32 = rgb(250, 250, 249);
+pub const C_TOOLBAR: u32 = rgb(252, 252, 251);
 pub const C_LIST: u32 = rgb(255, 255, 255);
-pub const C_TEXT: u32 = rgb(40, 40, 40);
-pub const C_DIM: u32 = rgb(120, 120, 120);
-pub const C_SEL: u32 = rgb(210, 226, 250);
-pub const C_HAS_TAG: u32 = rgb(0, 120, 212);
+pub const C_TEXT: u32 = rgb(32, 36, 42);
+pub const C_DIM: u32 = rgb(112, 120, 130);
+pub const C_SEL: u32 = rgb(232, 240, 254);
+pub const C_HAS_TAG: u32 = rgb(26, 115, 232);
+
+// 设计系统强调色（#1A73E8 系）
+pub const C_ACCENT: u32 = rgb(26, 115, 232);
+pub const C_ACCENT_DARK: u32 = rgb(23, 78, 166);
+pub const C_ACCENT_BG: u32 = rgb(232, 240, 254);
+pub const C_ACCENT_BORDER: u32 = rgb(210, 227, 252);
+pub const C_BORDER: u32 = rgb(226, 230, 235);
+pub const C_HOVER: u32 = rgb(242, 246, 251);
+pub const C_PANEL: u32 = rgb(248, 250, 252);
+pub const C_CODE_BG: u32 = rgb(246, 248, 251);
 
 pub struct Fonts {
     pub ui: w::HFONT,      // 微软雅黑 9pt
@@ -80,10 +90,10 @@ pub static mut WND_PROC_EDIT_OLD: w::WNDPROC = None;
 
 pub fn init() {
     unsafe {
-        let ui = make_font("Microsoft YaHei UI", 18, false, false);
-        let ui_bold = make_font("Microsoft YaHei UI", 18, true, false);
-        let edit_f = make_font("Consolas", 20, false, false);
-        let title_f = make_font("Microsoft YaHei UI", 30, true, false);
+        let ui = make_font("Microsoft YaHei UI", 15, false, false);
+        let ui_bold = make_font("Microsoft YaHei UI", 15, true, false);
+        let edit_f = make_font("Consolas", 17, false, false);
+        let title_f = make_font("Microsoft YaHei UI", 20, true, false);
         FONTS = Some(Fonts {
             ui,
             ui_bold,
