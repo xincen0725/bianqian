@@ -1,6 +1,6 @@
 [package]
 name = "bianqian"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "轻量桌面便签（Rust 原生 Win32，便携单程序）"
 

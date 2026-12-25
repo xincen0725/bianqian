@@ -5,15 +5,24 @@ fn one() -> u32 {
 }
 
 /// 一条便签的元数据（正文单独存 md/txt 文件，这里只存簿记信息）
+/// file 为稳定文件名，创建后不因修改标题或重命名而改变，保证外部引用与历史记录不失效。
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Note {
     pub title: String,
     pub kind: String, // "md" | "txt"
     pub file: String,
+    #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
     pub color: i32, // -1 无；0..5 色板
+    #[serde(default)]
     pub pinned: bool,
+    #[serde(default)]
     pub deleted: bool,
+    #[serde(default)]
+    pub deleted_at: Timestamp,
+    #[serde(default)]
+    pub custom_title: bool,
     pub created: Timestamp,
     pub updated: Timestamp,
 }
@@ -23,12 +32,14 @@ impl Note {
         let now = crate::util::now_ms();
         Self {
             title: title.to_string(),
-            kind: kind.to_string(),
+            kind: if kind == "txt" { "txt".into() } else { "md".into() },
             file: file.to_string(),
             tags: Vec::new(),
             color: -1,
             pinned: false,
             deleted: false,
+            deleted_at: 0,
+            custom_title: false,
             created: now,
             updated: now,
         }
@@ -65,10 +76,18 @@ pub struct Prefs {
     pub win_h: i32,
     #[serde(default = "pd_list_w")]
     pub list_w: i32,
-    #[serde(default = "pd_tag_w")]
-    pub tag_w: i32,
-    #[serde(default = "pd_prev_h")]
-    pub prev_h: i32,
+    #[serde(default = "pd_tag_h")]
+    pub tag_h: i32,
+    #[serde(default)]
+    pub tags_collapsed: bool,
+    #[serde(default = "pd_close_to_tray")]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub window_topmost: bool,
+    #[serde(default = "pd_dark_mode")]
+    pub dark_mode: u8, // 0 跟随系统，1 浅色，2 深色
+    #[serde(default)]
+    pub compact_list: bool,
     #[serde(default)]
     pub wrap: bool,
     #[serde(default = "pd_autosave")]
@@ -90,11 +109,14 @@ fn pd_win_h() -> i32 {
 fn pd_list_w() -> i32 {
     300
 }
-fn pd_tag_w() -> i32 {
-    150
+fn pd_tag_h() -> i32 {
+    186
 }
-fn pd_prev_h() -> i32 {
-    320
+fn pd_close_to_tray() -> bool {
+    true
+}
+fn pd_dark_mode() -> u8 {
+    0
 }
 fn pd_autosave() -> u64 {
     1500
@@ -108,26 +130,27 @@ impl Default for Prefs {
             win_w: pd_win_w(),
             win_h: pd_win_h(),
             list_w: pd_list_w(),
-            tag_w: pd_tag_w(),
-            prev_h: pd_prev_h(),
+            tag_h: pd_tag_h(),
+            tags_collapsed: false,
+            close_to_tray: true,
+            window_topmost: false,
+            dark_mode: pd_dark_mode(),
+            compact_list: false,
             wrap: true,
             autosave_ms: pd_autosave(),
         }
     }
 }
 
-/// history.json：键为标题，值为被覆盖前的正文
+/// 旧版 history.json 结构（仅用于启动时一次性迁移到按便签分目录的历史文件）
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub struct History {
-    /// 每键最新一条归档
+pub struct LegacyHistory {
     #[serde(default)]
-    pub at: std::collections::HashMap<String, TailEntry>,
-    #[serde(default)]
-    pub cursor: usize,
+    pub at: std::collections::HashMap<String, LegacyEntry>,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub struct TailEntry {
+pub struct LegacyEntry {
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
@@ -136,7 +159,6 @@ pub struct TailEntry {
     pub when: Timestamp,
 }
 
-/// startup.log 的一行
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct LogLine {
     #[serde(default)]

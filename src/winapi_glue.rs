@@ -364,6 +364,9 @@ pub const WM_RBUTTONUP: UINT = 0x0205;
 pub const WM_MOUSEMOVE: UINT = 0x0200;
 pub const WM_MOUSEWHEEL: UINT = 0x020A;
 pub const WM_MOUSEHWHEEL: UINT = 0x020E;
+pub const WM_SETTINGCHANGE: UINT = 0x001A;
+pub const WM_PRINTCLIENT: UINT = 0x0318;
+pub const PRF_CLIENT: u32 = 0x00000004;
 pub const WM_CAPTURECHANGED: UINT = 0x0215;
 pub const WM_CONTEXTMENU: UINT = 0x007B;
 pub const WM_HOTKEY: UINT = 0x0312;
@@ -460,7 +463,6 @@ pub const EM_STREAMOUT: UINT = WM_USER + 74;
 pub const EM_GETTEXTRANGE: UINT = WM_USER + 75;
 pub const EM_GETSEL: UINT = 0x00B0;
 pub const EM_SETSEL: UINT = 0x00B1;
-pub const EM_REPLACESEL: UINT = 0x00C2;
 pub const EM_SCROLLCARET: UINT = 0x00B7;
 pub const EM_SETSEL_EX: UINT = WM_USER + 55;
 pub const EM_SETREADONLY: UINT = 0x00CF;
@@ -473,6 +475,7 @@ pub const EM_GETLINECOUNT: UINT = 0x00BA;
 pub const EM_GETFIRSTVISIBLELINE: UINT = 0x00CE;
 pub const EM_SETHANDLE: UINT = 0x00BC;
 pub const EM_GETMODIFY: UINT = 0x00B8;
+pub const EM_REPLACESEL: UINT = 0x00C2;
 pub const EM_SETMODIFY: UINT = 0x00B9;
 
 pub const ST_DEFAULT: UINT = 0;
@@ -584,6 +587,7 @@ pub const VK_DOWN: u32 = 0x28;
 pub const VK_LEFT: u32 = 0x25;
 pub const VK_RIGHT: u32 = 0x27;
 pub const VK_DELETE: u32 = 0x2E;
+pub const VK_F1: u32 = 0x70;
 pub const VK_F2: u32 = 0x71;
 pub const VK_F3: u32 = 0x72;
 pub const VK_F5: u32 = 0x74;
@@ -604,6 +608,10 @@ pub const DT_NOPREFIX: UINT = 0x00000800;
 pub const DT_WORDBREAK: UINT = 0x00000010;
 pub const DT_END_ELLIPSIS: UINT = 0x00008000;
 pub const DT_NOCLIP: UINT = 0x00000100;
+
+pub const CS_VREDRAW: UINT = 0x0001;
+pub const CS_HREDRAW: UINT = 0x0002;
+pub const CS_DBLCLKS: UINT = 0x0008;
 
 pub const TRANSPARENT: i32 = 1;
 pub const OPAQUE: i32 = 2;
@@ -707,6 +715,7 @@ unsafe extern "system" {
     pub fn LoadIconW(hInstance: HINSTANCE, lpIconName: *const u16) -> HICON;
     pub fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const u16) -> HCURSOR;
     pub fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
+    pub fn SetWindowTextA(hWnd: HWND, lpString: *const u8) -> BOOL;
     pub fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub fn PostMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
@@ -797,6 +806,7 @@ unsafe extern "system" {
         wMsgFilterMax: UINT,
         wRemoveMsg: UINT,
     ) -> BOOL;
+    pub fn RedrawWindow(hWnd: HWND, lprcUpdate: *const RECT, hrgnUpdate: *mut std::ffi::c_void, flags: UINT) -> BOOL;
     pub fn MapWindowPoints(
         hWndFrom: HWND,
         hWndTo: HWND,
@@ -835,6 +845,8 @@ unsafe extern "system" {
     pub fn Rectangle(hDC: HDC, left: i32, top: i32, right: i32, bottom: i32) -> BOOL;
     pub fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     pub fn SetBkColor(hdc: HDC, color: COLORREF) -> COLORREF;
+    pub fn GetBkColor(hdc: HDC) -> COLORREF;
+    pub fn GetTextColor(hdc: HDC) -> COLORREF;
     pub fn SetTextColor(hdc: HDC, color: COLORREF) -> COLORREF;
     pub fn TextOutW(hdc: HDC, x: i32, y: i32, lpString: *const u16, c: i32) -> BOOL;
     pub fn DrawTextW(
@@ -875,7 +887,39 @@ unsafe extern "system" {
     ) -> BOOL;
     pub fn CreatePenIndirect(plpen: *const LOGPEN) -> HGDIOBJ;
     pub fn SelectBrush(hdc: HDC, hbr: HGDIOBJ) -> HGDIOBJ;
+    pub fn DeleteDC(hdc: HDC) -> BOOL;
+    pub fn Ellipse(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> BOOL;
+    pub fn GetClipBox(hdc: HDC, lprc: *mut RECT) -> i32;
+    pub fn IntersectClipRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+    pub fn SelectClipRgn(hdc: HDC, hrgn: *mut c_void) -> i32;
+    pub fn SetScrollInfo(hwnd: HWND, fnBar: i32, lpsi: *const SCROLLINFO, fRedraw: BOOL) -> i32;
+    pub fn GetScrollInfo(hwnd: HWND, fnBar: i32, lpsi: *mut SCROLLINFO) -> BOOL;
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SCROLLINFO {
+    pub cbSize: u32,
+    pub fMask: u32,
+    pub nMin: i32,
+    pub nMax: i32,
+    pub nPage: u32,
+    pub nPos: i32,
+    pub nTrackPos: i32,
+}
+
+pub const SB_VERT: i32 = 1;
+pub const SB_LINEUP: u32 = 0;
+pub const SB_LINEDOWN: u32 = 1;
+pub const SB_PAGEUP: u32 = 2;
+pub const SB_PAGEDOWN: u32 = 3;
+pub const SB_THUMBTRACK: u32 = 5;
+pub const SB_BOTTOM: u32 = 7;
+pub const SB_ENDSCROLL: u32 = 8;
+pub const SIF_RANGE: u32 = 0x0001;
+pub const SIF_PAGE: u32 = 0x0002;
+pub const SIF_POS: u32 = 0x0004;
+pub const SIF_TRACKPOS: u32 = 0x0010;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -896,6 +940,13 @@ unsafe extern "system" {
         lpDirectory: *const u16,
         nShowCmd: i32,
     ) -> isize;
+    pub fn ExtractIconExW(
+        lpszFile: *const u16,
+        nIconIndex: i32,
+        phiconLarge: *mut HICON,
+        phiconSmall: *mut HICON,
+        nIcons: UINT,
+    ) -> UINT;
 }
 
 #[link(name = "comdlg32")]
@@ -1020,4 +1071,196 @@ pub fn send_msg(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 pub fn post_msg(hwnd: HWND, msg: UINT, wp: WPARAM, lp: LPARAM) -> bool {
     unsafe { PostMessageW(hwnd, msg, wp, lp) != 0 }
+}
+
+// ---------- 追加 Win32 声明（数据与核心功能修复） ----------
+pub const MOVEFILE_REPLACE_EXISTING: DWORD = 0x00000001;
+pub const MOVEFILE_WRITE_THROUGH: DWORD = 0x00000008;
+pub const CP_ACP: UINT = 0;
+pub const CP_UTF8: UINT = 65001;
+
+pub const WM_GETTEXT: UINT = 0x000D;
+pub const WM_GETTEXTLENGTH: UINT = 0x000E;
+pub const WM_NCCREATE: UINT = 0x0081;
+pub const EM_UNDO: UINT = 0x00C7;
+pub const EC_LEFTMARGIN: WPARAM = 1;
+pub const EC_RIGHTMARGIN: WPARAM = 2;
+
+pub const VK_BACK: u32 = 0x08;
+pub const VK_SHIFT: u32 = 0x10;
+pub const MB_YESNO: UINT = 0x00000004;
+pub const MB_YESNOCANCEL: UINT = 0x00000003;
+pub const MB_ICONWARNING: UINT = 0x00000030;
+pub const MB_ICONQUESTION: UINT = 0x00000020;
+pub const MB_DEFBUTTON2: UINT = 0x00000100;
+pub const BS_DEFPUSHBUTTON: UINT = 0x00000001;
+pub const IDC_SIZEWE: usize = 32644;
+pub const IDC_HAND: usize = 32649;
+pub const EM_EMPTYUNDOBUFFER: UINT = 0x045B;
+pub const IDOK: WPARAM = 1;
+pub const IDCANCEL: WPARAM = 2;
+pub const IDYES: WPARAM = 6;
+pub const IDNO: WPARAM = 7;
+pub const GWL_STYLE: i32 = -16;
+pub const CW_USEDEFAULT: i32 = -2147483648i32;
+pub const GWL_WNDPROC: i32 = -4;
+pub const ODA_DRAWENTIRE: u32 = 0x0001;
+pub const OFN_ALLOWMULTISELECT: DWORD = 0x00000200;
+pub const OFN_HIDEREADONLY: DWORD = 0x00000004;
+pub const DLGC_WANTALLKEYS: UINT = 0x0004;
+pub const MF_POPUP_FLAGS: UINT = 0x0010;
+pub const TF_SFTAG: u32 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct WINDOWPLACEMENT {
+    pub length: UINT,
+    pub flags: UINT,
+    pub showCmd: UINT,
+    pub ptMinPosition: POINT,
+    pub ptMaxPosition: POINT,
+    pub rcNormalPosition: RECT,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    pub fn GetWindowPlacement(hWnd: HWND, lpwndpl: *mut WINDOWPLACEMENT) -> BOOL;
+    pub fn SetWindowPlacement(hWnd: HWND, lpwndpl: *const WINDOWPLACEMENT) -> BOOL;
+    pub fn EnumChildWindows(
+        hWndParent: HWND,
+        lpEnumFunc: Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>,
+        lParam: LPARAM,
+    ) -> BOOL;
+    pub fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: i32) -> i32;
+    pub fn SystemParametersInfoW(uiAction: UINT, uiParam: UINT, pvParam: *mut std::ffi::c_void, fWinIni: UINT) -> BOOL;
+}
+
+pub const GA_ROOT: u32 = 2;
+pub const BS_AUTOCHECKBOX: UINT = 0x00000003;
+pub const BS_AUTORADIOBUTTON: UINT = 0x00000009;
+pub const BM_SETCHECK: UINT = 0x00F1;
+pub const BM_GETCHECK: UINT = 0x00F0;
+pub const BST_CHECKED: WPARAM = 1;
+pub const CB_ADDSTRING: UINT = 0x0143;
+pub const CB_SETCURSEL: UINT = 0x014E;
+pub const CB_GETCURSEL: UINT = 0x0147;
+pub const CBN_SELCHANGE: usize = 1;
+pub const CBS_DROPDOWNLIST: UINT = 0x0003;
+
+#[link(name = "uxtheme")]
+unsafe extern "system" {
+    pub fn SetWindowTheme(hwnd: HWND, pszSubAppName: *const u16, pszSubIdList: *const u16) -> i32;
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    pub fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dwAttribute: DWORD,
+        pvAttribute: *const c_void,
+        cbAttribute: DWORD,
+    ) -> i32;
+}
+
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: DWORD = 20;
+pub const HKEY_CURRENT_USER: HANDLE = (-2147483647isize) as HANDLE;
+pub const KEY_READ: DWORD = 0x20019;
+pub const REG_SZ: DWORD = 1;
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    pub fn RegOpenKeyExW(
+        hKey: HANDLE,
+        lpSubKey: *const u16,
+        ulOptions: DWORD,
+        samDesired: DWORD,
+        phkResult: *mut HANDLE,
+    ) -> i32;
+    pub fn RegQueryValueExW(
+        hKey: HANDLE,
+        lpValueName: *const u16,
+        lpReserved: *mut DWORD,
+        lpType: *mut DWORD,
+        lpData: *mut u8,
+        lpcbData: *mut DWORD,
+    ) -> i32;
+    pub fn RegCloseKey(hKey: HANDLE) -> i32;
+}
+pub const WS_EX_CONTROLPARENT_BITS: u32 = 0x00010000;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MONITORINFO {
+    pub cbSize: DWORD,
+    pub rcMonitor: RECT,
+    pub rcWork: RECT,
+    pub dwFlags: DWORD,
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    pub fn MonitorFromRect(lprc: *const RECT, dwFlags: DWORD) -> *mut c_void;
+    pub fn GetMonitorInfoW(hMonitor: *mut c_void, lpmi: *mut MONITORINFO) -> BOOL;
+    pub fn EnumDisplayMonitors(
+        hdc: HDC,
+        lprcClip: *const RECT,
+        lpfnEnum: unsafe extern "system" fn(*mut c_void, HDC, *mut RECT, isize) -> BOOL,
+        dwData: isize,
+    ) -> BOOL;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SYSTEMTIME {
+    pub wYear: u16,
+    pub wMonth: u16,
+    pub wDayOfWeek: u16,
+    pub wDay: u16,
+    pub wHour: u16,
+    pub wMinute: u16,
+    pub wSecond: u16,
+    pub wMilliseconds: u16,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub fn MoveFileExW(
+        lpExistingFileName: *const u16,
+        lpNewFileName: *const u16,
+        dwFlags: DWORD,
+    ) -> BOOL;
+    pub fn MultiByteToWideChar(
+        CodePage: UINT,
+        dwFlags: DWORD,
+        lpMultiByteStr: *const u8,
+        cbMultiByte: i32,
+        lpWideCharStr: *mut u16,
+        cchWideChar: i32,
+    ) -> i32;
+    pub fn SystemTimeToTzSpecificLocalTime(
+        lpTimeZoneInformation: *mut c_void,
+        lpUniversalTime: *const SYSTEMTIME,
+        lpLocalTime: *mut SYSTEMTIME,
+    ) -> BOOL;
+    pub fn FileTimeToSystemTime(
+        lpFileTime: *const u32,
+        lpSystemTime: *mut SYSTEMTIME,
+    ) -> BOOL;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    pub fn CallWindowProcW(
+        lpPrevWndFunc: isize,
+        hWnd: HWND,
+        Msg: UINT,
+        wParam: WPARAM,
+        lParam: LPARAM,
+    ) -> LRESULT;
+    pub fn GetKeyState(nVirtKey: i32) -> i16;
+    pub fn IsDialogMessageW(hDlg: HWND, lpMsg: *mut MSG) -> BOOL;
+    pub fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> HWND;
+    pub fn RegisterWindowMessageW(lpString: *const u16) -> UINT;
+    pub fn PtInRect(lprc: *const RECT, pt: POINT) -> BOOL;
+    pub fn IsIconic(hWnd: HWND) -> BOOL;
 }
