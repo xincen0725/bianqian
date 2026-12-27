@@ -32,6 +32,12 @@
 - 支持从资源管理器拖入 .md / .txt 文件导入为便签（WM_DROPFILES；其它类型忽略并提示）；导入前先过保存门禁
 - 内嵌多尺寸应用图标与版本信息资源（assets/app.ico + app.rc，build.rs 用 windres 编译链接），任务栏/Alt+Tab/托盘不再用系统默认图标
 
+### 全局热键可自定义
+- 新增 prefs.hotkey_quick / prefs.hotkey_show（默认 Ctrl+Alt+N / Ctrl+Alt+B），可写任意 Ctrl+Alt+字母、Ctrl+Shift+F2 这类组合；留空表示不注册
+- 新增 controls::parse_hotkey / ormat_hotkey：可读文本 ↔ (修饰键, 虚拟键) 双向转换，非法写法记入启动日志并提示
+- 偏好设置新增两个热键输入框与实时解析结果提示，保存后立即反注册旧热键并按新组合注册
+- 修复 TackNote 等同类工具默认占用 Ctrl+Alt+N 导致的冲突（换一个组合即可）
+
 ### 偏好与细节
 - Prefs.wrap 自动换行开关真正生效（设置对话框新增「编辑器自动换行」项，关闭后长行横向滚动）
 - 分栏比例 split_ratio 持久化：拖拽后保存，重启恢复

@@ -195,19 +195,126 @@ pub fn brush_input() -> w::HBRUSH {
 pub const HK_NEW_NOTE: i32 = 9001;
 pub const HK_SHOW_MAIN: i32 = 9002;
 
-pub fn register_hotkeys(hwnd: w::HWND) {
-    unsafe {
-        // 两个全局热键都可能被别的程序（同类速记工具、输入法等）占用。
-        // 注册失败必须让用户看见，否则按键「没反应」却查不出原因。
-        let mut failed: Vec<&str> = Vec::new();
-        if w::RegisterHotKey(hwnd, HK_NEW_NOTE, w::MOD_CONTROL | w::MOD_ALT | w::MOD_NOREPEAT, 0x4E) == 0 {
-            failed.push("Ctrl+Alt+N（新建速记）");
+/// 把 "Ctrl+Alt+N" 这样的可读热键文本解析成 (修饰键掩码, 虚拟键码)。
+/// 修饰键支持 Ctrl / Alt / Shift / Win；主键支持 A-Z、0-9、F1-F24。
+/// 解析失败返回 None（调用方据此跳过注册并记日志，不静默乱注册）。
+pub fn parse_hotkey(text: &str) -> Option<(u32, u32)> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let mut mods: u32 = 0;
+    let mut key: Option<u32> = None;
+    for part in t.split('+') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
         }
-        if w::RegisterHotKey(hwnd, HK_SHOW_MAIN, w::MOD_CONTROL | w::MOD_ALT | w::MOD_NOREPEAT, 0x42) == 0 {
-            failed.push("Ctrl+Alt+B（唤醒主窗口）");
+        match p.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => mods |= w::MOD_CONTROL,
+            "alt" => mods |= w::MOD_ALT,
+            "shift" => mods |= w::MOD_SHIFT,
+            "win" | "meta" => mods |= w::MOD_WIN,
+            _ => {
+                if key.is_some() {
+                    return None; // 出现第二个主键
+                }
+                let up = p.to_ascii_uppercase();
+                if up.len() == 1 {
+                    let c = up.chars().next().unwrap();
+                    if c.is_ascii_alphabetic() {
+                        key = Some(c as u32); // 'A'..'Z' 的虚拟键码与 ASCII 大写相同
+                    } else if c.is_ascii_digit() {
+                        key = Some(c as u32); // '0'..'9' 同理
+                    } else {
+                        return None;
+                    }
+                } else if let Some(rest) = up.strip_prefix('F') {
+                    let n: u32 = rest.parse().ok()?;
+                    if !(1..=24).contains(&n) {
+                        return None;
+                    }
+                    key = Some(0x70 + n - 1); // VK_F1 = 0x70
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    key.map(|k| (mods | w::MOD_NOREPEAT, k))
+}
+
+/// 把 (修饰键掩码, 虚拟键码) 反向格式化成可读文本，用于偏好设置展示
+pub fn format_hotkey(mods: u32, vk: u32) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if mods & w::MOD_CONTROL != 0 {
+        parts.push("Ctrl");
+    }
+    if mods & w::MOD_ALT != 0 {
+        parts.push("Alt");
+    }
+    if mods & w::MOD_SHIFT != 0 {
+        parts.push("Shift");
+    }
+    if mods & w::MOD_WIN != 0 {
+        parts.push("Win");
+    }
+    let mut out = parts.join("+");
+    let key = if (0x41..=0x5A).contains(&vk) {
+        ((vk as u8) as char).to_string()
+    } else if (0x30..=0x39).contains(&vk) {
+        ((vk as u8) as char).to_string()
+    } else if (0x70..=0x87).contains(&vk) {
+        format!("F{}", vk - 0x70 + 1)
+    } else {
+        format!("0x{vk:02X}")
+    };
+    if !out.is_empty() {
+        out.push('+');
+    }
+    out.push_str(&key);
+    out
+}
+
+/// 已注册成功的热键（供退出时反注册）。值 (id, 是否注册成功)。
+pub fn registered_hotkeys() -> Vec<i32> {
+    REGISTERED.with(|r| r.borrow().clone())
+}
+
+thread_local! {
+    static REGISTERED: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 按当前偏好注册全局热键。返回失败的热键可读列表（供状态栏提示）。
+/// 已注册过的先反注册，避免设置变更后重复注册失败。
+pub fn register_hotkeys(hwnd: w::HWND) -> Vec<String> {
+    unsafe {
+        // 先反注册旧的
+        for id in registered_hotkeys() {
+            let _ = w::UnregisterHotKey(hwnd, id);
+        }
+        REGISTERED.with(|r| r.borrow_mut().clear());
+        let (quick, show) = crate::app::peek(|st| (st.prefs.hotkey_quick.clone(), st.prefs.hotkey_show.clone()));
+        let mut failed: Vec<String> = Vec::new();
+        for (id, label, text) in [(HK_NEW_NOTE, "新建速记", quick.as_str()), (HK_SHOW_MAIN, "唤醒主窗口", show.as_str())] {
+            if text.trim().is_empty() {
+                continue; // 用户主动关闭了这个热键
+            }
+            match parse_hotkey(text) {
+                Some((mods, vk)) => {
+                    if w::RegisterHotKey(hwnd, id, mods, vk) != 0 {
+                        REGISTERED.with(|r| r.borrow_mut().push(id));
+                    } else {
+                        failed.push(format!("{text}（{label}）"));
+                    }
+                }
+                None => {
+                    failed.push(format!("{text}（{label}，格式无法识别，请用 Ctrl+Alt+字母 这类写法）"));
+                }
+            }
         }
         if !failed.is_empty() {
-            let msg = format!("全局热键被其它程序占用：{}", failed.join("、"));
+            let msg = format!("全局热键被其它程序占用或无效：{}", failed.join("、"));
             crate::io::append_log(&crate::storage_models::LogLine {
                 at: crate::util::now_ms(),
                 kind: "hotkey".into(),
@@ -215,13 +322,16 @@ pub fn register_hotkeys(hwnd: w::HWND) {
             });
             crate::app::with(|st| st.status = msg);
         }
+        failed
     }
 }
 
 pub fn unregister_hotkeys_for(hwnd: w::HWND) {
     unsafe {
-        let _ = w::UnregisterHotKey(hwnd, HK_NEW_NOTE);
-        let _ = w::UnregisterHotKey(hwnd, HK_SHOW_MAIN);
+        for id in registered_hotkeys() {
+            let _ = w::UnregisterHotKey(hwnd, id);
+        }
+        REGISTERED.with(|r| r.borrow_mut().clear());
     }
 }
 

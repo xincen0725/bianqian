@@ -2454,7 +2454,7 @@ fn more_menu(hwnd: w::HWND) {
 }
 
 pub fn show_shortcuts_help(hwnd: w::HWND) {
-    let help = "便签快捷键一览\n\n全局热键（任何软件界面都可用）：\n  Ctrl + Alt + N   全局新建 Markdown 便签\n  Ctrl + Alt + B   唤醒并显示主窗口\n\n窗口内快捷键：\n  Ctrl + N         新建 Markdown 便签\n  Ctrl + S         立即保存\n  Ctrl + F         文内查找（Enter 下一个 / Shift+Enter 上一个 / Esc 关闭）\n  Ctrl + Shift + F 跨笔记搜索（聚焦左侧搜索框）\n  Ctrl + E         编辑 / 预览 切换\n  Ctrl + Shift + E 左右分栏（编辑 + 预览）\n  Ctrl + Shift + T 窗口置顶 开关\n  Ctrl + Backspace 删除光标前一个词\n  Tab              插入 4 空格缩进\n  F2               重命名当前便签\n  F1               打开本快捷键说明\n  Esc              先收起查找条；否则退出预览 / 清除标签与搜索筛选\n\n列表中：↑↓ 切换便签，Enter 编辑，Delete 移入回收站。\n标签面板：支持同时选中多个标签，右上角可切换「全部满足 / 任一满足」。\nMarkdown 预览：蓝色下划线链接可直接点击在浏览器打开。";
+    let help = "便签快捷键一览\n\n全局热键（任何软件界面都可用，可在「偏好设置」里改成别的组合；被占用时启动日志会点名）：\n  Ctrl + Alt + N   全局新建 Markdown 便签\n  Ctrl + Alt + B   唤醒并显示主窗口\n\n窗口内快捷键：\n  Ctrl + N         新建 Markdown 便签\n  Ctrl + S         立即保存\n  Ctrl + F         文内查找（Enter 下一个 / Shift+Enter 上一个 / Esc 关闭）\n  Ctrl + Shift + F 跨笔记搜索（聚焦左侧搜索框）\n  Ctrl + E         编辑 / 预览 切换\n  Ctrl + Shift + E 左右分栏（编辑 + 预览）\n  Ctrl + Shift + T 窗口置顶 开关\n  Ctrl + Backspace 删除光标前一个词\n  Tab              插入 4 空格缩进\n  F2               重命名当前便签\n  F1               打开本快捷键说明\n  Esc              先收起查找条；否则退出预览 / 清除标签与搜索筛选\n\n列表中：↑↓ 切换便签，Enter 编辑，Delete 移入回收站。\n标签面板：支持同时选中多个标签，右上角可切换「全部满足 / 任一满足」。\nMarkdown 预览：蓝色下划线链接可直接点击在浏览器打开。";
     msgbox_info_w(hwnd, "快捷键与使用说明", help);
 }
 
@@ -3115,7 +3115,40 @@ fn build_modal_controls(hwnd: w::HWND) {
                     }
                     w::send_msg(cb, w::CB_SETCURSEL, cur, 0);
                 }
-                create_modal_buttons(hwnd, inst, &[("保存设置", 1), ("取消", 0)], 246, 288);
+                // 全局热键可自定义：两个 EDIT，填 "Ctrl+Alt+N" 这类写法；留空则不注册
+                let hk_quick = app::with(|s| s.prefs.hotkey_quick.clone());
+                let hk_show = app::with(|s| s.prefs.hotkey_show.clone());
+                for (y, label, id, value) in [
+                    (270, "速记热键：", 60, hk_quick),
+                    (306, "唤醒热键：", 61, hk_show),
+                ] {
+                    let lw = w::w(label);
+                    w::CreateWindowExW(0, w::w("STATIC").as_ptr(), lw.as_ptr(), w::WS_CHILD | w::WS_VISIBLE, 24, y + 4, 140, 22, hwnd, std::ptr::null_mut(), inst, std::ptr::null_mut());
+                    let val = w::w(&value);
+                    let ed = w::CreateWindowExW(w::WS_EX_CLIENTEDGE, w::w("EDIT").as_ptr(), val.as_ptr(),
+                        w::WS_CHILD | w::WS_VISIBLE | w::WS_TABSTOP | w::ES_LEFT | w::ES_AUTOHSCROLL,
+                        174, y, 280, 24, hwnd, id as *mut std::ffi::c_void, inst, std::ptr::null_mut());
+                    w::send_msg(ed, w::WM_SETFONT, C::font_ui() as usize, 1);
+                }
+                let hint = w::w("热键写法：Ctrl+Alt+N / Ctrl+Shift+F2；留空表示不注册该热键");
+                w::CreateWindowExW(0, w::w("STATIC").as_ptr(), hint.as_ptr(), w::WS_CHILD | w::WS_VISIBLE, 24, 340, 440, 20, hwnd, std::ptr::null_mut(), inst, std::ptr::null_mut());
+                let cur_tip = {
+                    let q = crate::controls::format_hotkey(
+                        crate::controls::parse_hotkey(&app::with(|s| s.prefs.hotkey_quick.clone()))
+                            .map(|(m, _)| m).unwrap_or(0),
+                        crate::controls::parse_hotkey(&app::with(|s| s.prefs.hotkey_quick.clone()))
+                            .map(|(_, k)| k).unwrap_or(0),
+                    );
+                    let s = crate::controls::parse_hotkey(&app::with(|s| s.prefs.hotkey_show.clone()));
+                    let s = match s {
+                        Some((m, k)) => crate::controls::format_hotkey(m, k),
+                        None => "（未注册）".to_string(),
+                    };
+                    format!("当前解析结果：速记 {q} · 唤醒 {s}")
+                };
+                let tipw = w::w(&cur_tip);
+                w::CreateWindowExW(0, w::w("STATIC").as_ptr(), tipw.as_ptr(), w::WS_CHILD | w::WS_VISIBLE, 24, 362, 460, 18, hwnd, std::ptr::null_mut(), inst, std::ptr::null_mut());
+                create_modal_buttons(hwnd, inst, &[("保存设置", 1), ("取消", 0)], 196, 392);
             }
         }
     }
@@ -3151,6 +3184,16 @@ unsafe fn set_combo_selection_from_state(st: &ModalState, hwnd: w::HWND) {
             let autosave_ms = match get_sel(150) { 0 => 800, 1 => 1500, _ => 3000 };
             let tags_collapsed = get_sel(190) == 1;
             let wrap = get_sel(230) == 0;
+            // 读取两个热键输入框
+            let read_hk = |id: i32| -> String {
+                let ed = w::GetDlgItem(hwnd, id);
+                if ed.is_null() {
+                    return String::new();
+                }
+                w::get_window_text(ed).trim().to_string()
+            };
+            let hk_quick = read_hk(60);
+            let hk_show = read_hk(61);
             app::with(|s| {
                 s.prefs.close_to_tray = close_tray;
                 s.tray_on = close_tray && s.tray_on;
@@ -3159,8 +3202,12 @@ unsafe fn set_combo_selection_from_state(st: &ModalState, hwnd: w::HWND) {
                 s.prefs.autosave_ms = autosave_ms;
                 s.prefs.tags_collapsed = tags_collapsed;
                 s.prefs.wrap = wrap;
+                s.prefs.hotkey_quick = hk_quick.clone();
+                s.prefs.hotkey_show = hk_show.clone();
                 s.save_prefs();
             });
+            // 热键变更立即生效：先反注册旧热键，再按新设置注册
+            crate::controls::register_hotkeys(ui().hwnd);
             apply_theme_mode(ui().hwnd);
             apply_wrap_pref();
             ui().layout();
@@ -3505,9 +3552,9 @@ fn open_settings_dialog(parent: w::HWND) {
     unsafe {
         let inst = w::GetModuleHandleW(std::ptr::null());
         let t = w::w("偏好设置");
-        let hwnd = w::CreateWindowExW(0, w::w(CLS_DIALOG).as_ptr(), t.as_ptr(), w::WS_OVERLAPPED | w::WS_CAPTION | w::WS_SYSMENU, 0, 0, 500, 376, parent, w::NULL_MENU, inst, &mut st as *mut ModalState as *mut std::ffi::c_void);
+        let hwnd = w::CreateWindowExW(0, w::w(CLS_DIALOG).as_ptr(), t.as_ptr(), w::WS_OVERLAPPED | w::WS_CAPTION | w::WS_SYSMENU, 0, 0, 520, 480, parent, w::NULL_MENU, inst, &mut st as *mut ModalState as *mut std::ffi::c_void);
         if hwnd.is_null() { return; }
-        center_dialog_on_parent(parent, hwnd, 500, 376);
+        center_dialog_on_parent(parent, hwnd, 520, 480);
         run_modal_loop(parent, hwnd);
         if st.action == 1 {
             ui().set_status("偏好设置已保存并生效");

@@ -95,6 +95,19 @@ pub struct Prefs {
     /// 分栏模式下编辑区/预览区的比例（0.25..0.75），重启后保持
     #[serde(default = "pd_split_ratio")]
     pub split_ratio: f32,
+    /// 全局热键：速记（默认 Ctrl+Alt+N）与唤醒主窗口（默认 Ctrl+Alt+B）。
+    /// 用可读文本存，空字符串表示不注册该热键（用户主动关闭）。
+    #[serde(default = "pd_hotkey_quick")]
+    pub hotkey_quick: String,
+    #[serde(default = "pd_hotkey_show")]
+    pub hotkey_show: String,
+}
+
+fn pd_hotkey_quick() -> String {
+    "Ctrl+Alt+N".into()
+}
+fn pd_hotkey_show() -> String {
+    "Ctrl+Alt+B".into()
 }
 
 fn pd_win_x() -> i32 {
@@ -145,6 +158,8 @@ impl Default for Prefs {
             wrap: true,
             autosave_ms: pd_autosave(),
             split_ratio: pd_split_ratio(),
+            hotkey_quick: pd_hotkey_quick(),
+            hotkey_show: pd_hotkey_show(),
         }
     }
 }
