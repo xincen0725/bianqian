@@ -3188,17 +3188,20 @@ fn build_modal_controls(hwnd: w::HWND) {
 
 unsafe fn create_modal_buttons(hwnd: w::HWND, inst: w::HINSTANCE, btns: &[(&str, i32)], first_x: i32, y: i32) {
     unsafe {
+        let sc = |v: i32| crate::gui::dpi_scale(v);
         let mut x = first_x;
         for (i, (label, action)) in btns.iter().enumerate() {
             let cid: i32 = 100 + i as i32;
             let l = w::w(label);
-            let bw_px = if label.chars().count() > 8 { 162 } else { 92 };
-            w::CreateWindowExW(0, w::w("BUTTON").as_ptr(), l.as_ptr(), w::WS_CHILD | w::WS_VISIBLE | w::WS_TABSTOP | w::BS_OWNERDRAW, x, y, bw_px, 34, hwnd, cid as *mut std::ffi::c_void, inst, std::ptr::null_mut());
+            // 按钮宽度按 DPI 缩放：中文长标签给宽档，短标签给窄档（原来写死 162/92，高 DPI 下偏小）
+            let bw_px = sc(if label.chars().count() > 8 { 162 } else { 92 });
+            let bh_px = sc(34);
+            w::CreateWindowExW(0, w::w("BUTTON").as_ptr(), l.as_ptr(), w::WS_CHILD | w::WS_VISIBLE | w::WS_TABSTOP | w::BS_OWNERDRAW, x, y, bw_px, bh_px, hwnd, cid as *mut std::ffi::c_void, inst, std::ptr::null_mut());
             let bw = w::GetDlgItem(hwnd, cid);
             if !bw.is_null() {
                 w::SetWindowLongPtrW(bw, w::GWLP_USERDATA, *action as isize);
             }
-            x += bw_px + 8;
+            x += bw_px + sc(8);
         }
     }
 }

@@ -21,6 +21,8 @@ pub enum Block {
     /// (缩进级别, 前缀符号字符串 [• / 1. / ☐ / ☑], 内容)
     ListItem(usize, String, Vec<Span>),
     Rule,
+    /// GFM 表格：rows[0] 是表头行，其余是数据行；每个单元格为纯文本
+    Table(Vec<Vec<String>>),
 }
 
 pub fn parse(text: &str) -> Vec<Block> {
@@ -124,6 +126,19 @@ pub fn parse(text: &str) -> Vec<Block> {
             continue;
         }
 
+        // GFM 表格：当前行是表头（含 |），下一行是分隔行（|---|:--:|）→ 收集到连续的非空行
+        if t.contains('|') && i < all_lines.len() {
+            let sep = all_lines[i].trim_end_matches('\r').trim();
+            if is_table_separator(sep) {
+                if let Some(rows) = parse_table(&all_lines, i - 1, &mut i) {
+                    flush_para(&mut out, &mut para_lines);
+                    flush_quote(&mut out, &mut quote_buf);
+                    out.push(Block::Table(rows));
+                    continue;
+                }
+            }
+        }
+
         if let Some((level, body)) = parse_heading(line) {
             flush_para(&mut out, &mut para_lines);
             flush_quote(&mut out, &mut quote_buf);
@@ -156,6 +171,88 @@ pub fn parse(text: &str) -> Vec<Block> {
     flush_quote(&mut out, &mut quote_buf);
 
     out
+}
+
+/// GFM 表格分隔行：形如 `| --- | :---: | ---: |`，或 `--- | ---`。
+/// 每个单元格必须是「可选冒号 + 至少一个短横 + 可选冒号」，至少一列。
+fn is_table_separator(t: &str) -> bool {
+    if !t.contains('|') && !t.contains('-') {
+        return false;
+    }
+    if !t.contains('|') {
+        return false;
+    }
+    let cells = split_table_row(t);
+    if cells.is_empty() {
+        return false;
+    }
+    cells.iter().all(|c| {
+        let c = c.trim();
+        if c.is_empty() {
+            return false;
+        }
+        let c = c.strip_prefix(':').unwrap_or(c);
+        let c = c.strip_suffix(':').unwrap_or(c);
+        !c.is_empty() && c.chars().all(|ch| ch == '-')
+    })
+}
+
+/// 按未转义的 `|` 切分一行表格，去掉首尾可选竖线，单元格 trim。
+fn split_table_row(line: &str) -> Vec<String> {
+    let t = line.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = t.strip_suffix('|').unwrap_or(t);
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut esc = false;
+    for ch in t.chars() {
+        if esc {
+            cur.push(ch);
+            esc = false;
+            continue;
+        }
+        match ch {
+            '\\' => {
+                esc = true;
+                cur.push(ch);
+            }
+            '|' => {
+                out.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    out.push(cur.trim().to_string());
+    out
+}
+
+/// 解析一张 GFM 表格。
+/// `header_idx` 指向表头行；`i` 指向分隔行（调用方已确认 all_lines[*i] 是分隔行）。
+/// 成功后把 `i` 推进到表格之后，返回 Some(rows)；rows[0] 是表头。
+fn parse_table(all_lines: &[&str], header_idx: usize, i: &mut usize) -> Option<Vec<Vec<String>>> {
+    let _ = header_idx;
+    let header = split_table_row(all_lines[*i - 1].trim_end_matches('\r'));
+    if header.is_empty() {
+        return None;
+    }
+    let ncols = header.len();
+    // 消费分隔行
+    *i += 1;
+    let mut rows: Vec<Vec<String>> = vec![header];
+    while *i < all_lines.len() {
+        let raw = all_lines[*i].trim_end_matches('\r');
+        let t = raw.trim();
+        if t.is_empty() || !t.contains('|') {
+            break;
+        }
+        let mut cells = split_table_row(t);
+        // 行短了补空，长了截断（GFM 规范：多余单元格忽略，缺少的补空）
+        cells.resize(ncols, String::new());
+        rows.push(cells);
+        *i += 1;
+    }
+    Some(rows)
 }
 
 /// Setext 下划线：整行只有 `=` 或只有 `-`（至少一个字符，允许行尾空白）

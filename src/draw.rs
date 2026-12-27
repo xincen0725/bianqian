@@ -1034,9 +1034,59 @@ fn layout_blocks(hdc: w::HDC, content_w: i32, blocks: &[Block], start_y: i32, dr
                 }
                 y += 12;
             }
+            Block::Table(rows) => {
+                if rows.is_empty() {
+                    continue;
+                }
+                let ncols = rows.iter().map(|r| r.len()).max().unwrap_or(0).max(1);
+                let col_w = (content_w / ncols as i32).max(40);
+                let row_h = 30i32;
+                y += 6;
+                for (ri, row) in rows.iter().enumerate() {
+                    let row_top = y;
+                    let is_header = ri == 0;
+                    if draw_enabled && row_top + row_h > client_rc.top && row_top < client_rc.bottom {
+                        if is_header {
+                            let hb = w::RECT { left: origin_x, top: row_top, right: origin_x + col_w * ncols as i32, bottom: row_top + row_h };
+                            fill_color(hdc, &hb, C::c_code_bg());
+                        }
+                    }
+                    for ci in 0..ncols {
+                        let cell = row.get(ci).map(|s| s.as_str()).unwrap_or("");
+                        let cell_pad = 8i32;
+                        let r = w::RECT {
+                            left: origin_x + ci as i32 * col_w + cell_pad,
+                            top: row_top,
+                            right: origin_x + (ci as i32 + 1) * col_w - cell_pad,
+                            bottom: row_top + row_h,
+                        };
+                        if draw_enabled && row_top + row_h > client_rc.top && row_top < client_rc.bottom {
+                            let spans = inline_text_spans(cell);
+                            let font = if is_header { C::font_ui_bold() } else { C::font_ui() };
+                            let mut cell_y = row_top + (row_h - 22) / 2;
+                            draw_inline_lines(hdc, &spans, r.left, &mut cell_y, (r.right - r.left).max(10), &client_rc, font, 22, C::c_text(), draw_enabled);
+                        }
+                    }
+                    if draw_enabled && row_top + row_h > client_rc.top && row_top < client_rc.bottom {
+                        // 行分隔线
+                        let sep = w::RECT { left: origin_x, top: row_top + row_h - 1, right: origin_x + col_w * ncols as i32, bottom: row_top + row_h };
+                        fill_color(hdc, &sep, C::c_border());
+                    }
+                    y += row_h;
+                }
+                y += 8;
+            }
         }
     }
     y - start_y
+}
+
+/// 把纯文本单元格转成单个 Text span（表格内不再解析行内语法，保持简洁可预期）
+fn inline_text_spans(s: &str) -> Vec<Span> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    vec![Span::Text(s.to_string())]
 }
 
 fn draw_inline_lines(
