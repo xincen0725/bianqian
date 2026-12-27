@@ -92,6 +92,9 @@ pub struct Prefs {
     pub wrap: bool,
     #[serde(default = "pd_autosave")]
     pub autosave_ms: u64,
+    /// 分栏模式下编辑区/预览区的比例（0.25..0.75），重启后保持
+    #[serde(default = "pd_split_ratio")]
+    pub split_ratio: f32,
 }
 
 fn pd_win_x() -> i32 {
@@ -121,6 +124,9 @@ fn pd_dark_mode() -> u8 {
 fn pd_autosave() -> u64 {
     1500
 }
+fn pd_split_ratio() -> f32 {
+    0.5
+}
 
 impl Default for Prefs {
     fn default() -> Self {
@@ -138,6 +144,7 @@ impl Default for Prefs {
             compact_list: false,
             wrap: true,
             autosave_ms: pd_autosave(),
+            split_ratio: pd_split_ratio(),
         }
     }
 }

@@ -469,6 +469,8 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
                 let total = (w::client_rect(hwnd).w() - list_w - 4).max(200);
                 let ratio = ((x - list_w - 4) as f32 / total as f32).clamp(0.25, 0.75);
                 SPLIT_RATIO.with(|r| r.set(ratio));
+                // 记进 prefs，松手时统一落盘（拖动中不写盘，避免频繁 IO）
+                app::with(|st| st.prefs.split_ratio = ratio);
                 ui().layout();
                 w::InvalidateRect(hwnd, std::ptr::null(), 0);
                 return 0;
@@ -900,6 +902,42 @@ pub fn current_split_ratio() -> f32 {
     SPLIT_RATIO.with(|r| r.get()).clamp(0.25, 0.75)
 }
 
+/// 启动时从 prefs 恢复分栏比例，让上次拖好的比例重启后仍然保持
+pub fn init_split_ratio_from_prefs() {
+    let ratio = app::peek(|st| st.prefs.split_ratio).clamp(0.25, 0.75);
+    SPLIT_RATIO.with(|r| r.set(ratio));
+}
+
+/// 应用「自动换行」偏好到编辑器。
+/// 多行 EDIT 的换行由样式位决定：去掉 ES_AUTOHSCROLL 并加 WS_HSCROLL → 自动换行；
+/// 去掉 WS_HSCROLL 并加 ES_AUTOHSCROLL → 长行横向滚动。
+pub fn apply_wrap_pref() {
+    unsafe {
+        let ed = ui().edit;
+        if ed.is_null() || w::IsWindow(ed) == 0 {
+            return;
+        }
+        let wrap = app::peek(|st| st.prefs.wrap);
+        let mut style = w::GetWindowLongPtrW(ed, w::GWL_STYLE) as u32;
+        if wrap {
+            style &= !(w::ES_AUTOHSCROLL as u32);
+            style |= w::WS_HSCROLL;
+        } else {
+            style &= !(w::WS_HSCROLL as u32);
+            style |= w::ES_AUTOHSCROLL as u32;
+        }
+        w::SetWindowLongPtrW(ed, w::GWL_STYLE, style as isize);
+        // 样式变更后必须重设一次窗口尺寸，EDIT 才会重新计算滚动条与折行
+        let mut rc: w::RECT = std::mem::zeroed();
+        w::GetWindowRect(ed, &mut rc);
+        let wpx = rc.right - rc.left;
+        let hpx = rc.bottom - rc.top;
+        w::SetWindowPos(ed, std::ptr::null_mut(), 0, 0, wpx.max(1), hpx.max(1),
+                        w::SWP_NOMOVE | w::SWP_NOZORDER | w::SWP_FRAMECHANGED);
+        w::InvalidateRect(ed, std::ptr::null(), 1);
+    }
+}
+
 fn split_preview_divider_x(rc: &w::RECT) -> i32 {
     let list_w = app::with(|st| st.prefs.list_w);
     let ed_x = list_w + 1;
@@ -1073,10 +1111,39 @@ fn draw_statusbar(hdc: w::HDC, rc: &w::RECT) {
     }
     STATUS_CHIP_RECTS.with(|s| *s.borrow_mut() = chip_rects);
 
-    // 右侧统计
-    let right_txt = format!("{} 字  ·  {} 条便签  ·  回收站 {}", cur_chars, total_cnt, trash_cnt);
-    let rr = w::RECT { left: (rc.right - 340).max(cx + 8), top: bar.top, right: rc.right - 12, bottom: bar.bottom };
+    // 右侧统计：优先从编辑器实时取光标行列与字数（打字未提交时也要更新）
+    let (caret_line, caret_col, live_chars) = editor_caret_stats().unwrap_or((1, 1, cur_chars));
+    let right_txt = format!("Ln {}, Col {}  ·  {} 字  ·  {} 条便签  ·  回收站 {}", caret_line, caret_col, live_chars, total_cnt, trash_cnt);
+    let rr = w::RECT { left: (rc.right - 420).max(cx + 8), top: bar.top, right: rc.right - 12, bottom: bar.bottom };
     draw::text_rect_font(hdc, C::font_small(), &rr, &right_txt, w::DT_RIGHT | w::DT_VCENTER | w::DT_SINGLELINE, C::c_dim());
+}
+
+/// 取编辑器当前光标的 (行, 列, 实时字数)。读不到时返回 None，由调用方回退到状态里的字数。
+fn editor_caret_stats() -> Option<(i32, i32, usize)> {
+    unsafe {
+        let ed = ui().edit;
+        if ed.is_null() || w::IsWindow(ed) == 0 {
+            return None;
+        }
+        let text = w::get_window_text(ed);
+        let sel = w::SendMessageW(ed, w::EM_GETSEL, 0, 0);
+        let caret = (sel & 0xFFFF) as usize;
+        // 用 UTF-16 码元数到光标处，再按换行拆行；EDIT 文本本身就是 UTF-16，与 EM_GETSEL 单位一致
+        let u16s: Vec<u16> = text.encode_utf16().collect();
+        let caret = caret.min(u16s.len());
+        let mut line = 1i32;
+        let mut col = 1i32;
+        for &u in &u16s[..caret] {
+            if u == '\n' as u16 {
+                line += 1;
+                col = 1;
+            } else if u != '\r' as u16 {
+                col += 1;
+            }
+        }
+        let chars = text.chars().filter(|c| *c != '\r' && *c != '\n').count();
+        Some((line, col, chars))
+    }
 }
 
 fn handle_statusbar_click(hwnd: w::HWND, x: i32) {
@@ -1120,6 +1187,10 @@ fn edit_subclass_raw_impl(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM)
         match msg {
             w::WM_GETDLGCODE => {
                 return (w::DefWindowProcW(hwnd, msg, wp, lp) as usize | w::DLGC_WANTALLKEYS as usize) as isize;
+            }
+            w::WM_KEYUP | w::WM_LBUTTONUP => {
+                // 光标移动后状态栏的行列号要跟着变。消息照常往下传，只是额外请求重绘主窗口。
+                w::InvalidateRect(ui().hwnd, std::ptr::null(), 0);
             }
             w::WM_KEYDOWN => {
                 // 查找条开着时优先按查找语义处理（Esc 收起 / Enter 跳转 / F3 跳转）
@@ -2019,6 +2090,9 @@ fn on_command(hwnd: w::HWND, wp: w::WPARAM, lp: w::LPARAM) -> w::LRESULT {
             4011 => { open_settings_dialog(hwnd); return 0; }
             4012 => { show_shortcuts_help(hwnd); return 0; }
             4013 => { open_find_bar(hwnd); return 0; }
+            4020 => { set_preview_mode(hwnd, 0); return 0; }
+            4021 => { set_preview_mode(hwnd, 2); return 0; }
+            4022 => { set_preview_mode(hwnd, 1); return 0; }
             4009 => { quit_app(hwnd); return 0; }
             // 以下与列表/标签右键菜单共用同一套业务动作，便于键盘与外部调用；
             // 与右键菜单保持一致的语义，避免出现「菜单里能做、命令做不到」的分叉
@@ -2947,6 +3021,7 @@ fn build_modal_controls(hwnd: w::HWND) {
                         if ms <= 900 { 0 } else if ms <= 2000 { 1 } else { 2 }
                     }),
                     (190, "标签面板默认状态：", vec!["展开显示", "折叠收起"], if app::with(|s| s.prefs.tags_collapsed) { 1 } else { 0 }),
+                    (230, "编辑器自动换行：", vec!["自动换行（默认）", "不换行（横向滚动）"], if app::with(|s| s.prefs.wrap) { 0 } else { 1 }),
                 ];
                 for (y, label, items, cur) in groups {
                     let lw = w::w(label);
@@ -2959,7 +3034,7 @@ fn build_modal_controls(hwnd: w::HWND) {
                     }
                     w::send_msg(cb, w::CB_SETCURSEL, cur, 0);
                 }
-                create_modal_buttons(hwnd, inst, &[("保存设置", 1), ("取消", 0)], 246, 248);
+                create_modal_buttons(hwnd, inst, &[("保存设置", 1), ("取消", 0)], 246, 288);
             }
         }
     }
@@ -2994,6 +3069,7 @@ unsafe fn set_combo_selection_from_state(st: &ModalState, hwnd: w::HWND) {
             let compact = get_sel(110) == 1;
             let autosave_ms = match get_sel(150) { 0 => 800, 1 => 1500, _ => 3000 };
             let tags_collapsed = get_sel(190) == 1;
+            let wrap = get_sel(230) == 0;
             app::with(|s| {
                 s.prefs.close_to_tray = close_tray;
                 s.tray_on = close_tray && s.tray_on;
@@ -3001,9 +3077,11 @@ unsafe fn set_combo_selection_from_state(st: &ModalState, hwnd: w::HWND) {
                 s.prefs.compact_list = compact;
                 s.prefs.autosave_ms = autosave_ms;
                 s.prefs.tags_collapsed = tags_collapsed;
+                s.prefs.wrap = wrap;
                 s.save_prefs();
             });
             apply_theme_mode(ui().hwnd);
+            apply_wrap_pref();
             ui().layout();
             ui().rebuild_list(true);
         }
@@ -3346,9 +3424,9 @@ fn open_settings_dialog(parent: w::HWND) {
     unsafe {
         let inst = w::GetModuleHandleW(std::ptr::null());
         let t = w::w("偏好设置");
-        let hwnd = w::CreateWindowExW(0, w::w(CLS_DIALOG).as_ptr(), t.as_ptr(), w::WS_OVERLAPPED | w::WS_CAPTION | w::WS_SYSMENU, 0, 0, 500, 336, parent, w::NULL_MENU, inst, &mut st as *mut ModalState as *mut std::ffi::c_void);
+        let hwnd = w::CreateWindowExW(0, w::w(CLS_DIALOG).as_ptr(), t.as_ptr(), w::WS_OVERLAPPED | w::WS_CAPTION | w::WS_SYSMENU, 0, 0, 500, 376, parent, w::NULL_MENU, inst, &mut st as *mut ModalState as *mut std::ffi::c_void);
         if hwnd.is_null() { return; }
-        center_dialog_on_parent(parent, hwnd, 500, 336);
+        center_dialog_on_parent(parent, hwnd, 500, 376);
         run_modal_loop(parent, hwnd);
         if st.action == 1 {
             ui().set_status("偏好设置已保存并生效");

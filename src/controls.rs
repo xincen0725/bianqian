@@ -197,8 +197,24 @@ pub const HK_SHOW_MAIN: i32 = 9002;
 
 pub fn register_hotkeys(hwnd: w::HWND) {
     unsafe {
-        let _ = w::RegisterHotKey(hwnd, HK_NEW_NOTE, w::MOD_CONTROL | w::MOD_ALT | w::MOD_NOREPEAT, 0x4E);
-        let _ = w::RegisterHotKey(hwnd, HK_SHOW_MAIN, w::MOD_CONTROL | w::MOD_ALT | w::MOD_NOREPEAT, 0x42);
+        // 两个全局热键都可能被别的程序（同类速记工具、输入法等）占用。
+        // 注册失败必须让用户看见，否则按键「没反应」却查不出原因。
+        let mut failed: Vec<&str> = Vec::new();
+        if w::RegisterHotKey(hwnd, HK_NEW_NOTE, w::MOD_CONTROL | w::MOD_ALT | w::MOD_NOREPEAT, 0x4E) == 0 {
+            failed.push("Ctrl+Alt+N（新建速记）");
+        }
+        if w::RegisterHotKey(hwnd, HK_SHOW_MAIN, w::MOD_CONTROL | w::MOD_ALT | w::MOD_NOREPEAT, 0x42) == 0 {
+            failed.push("Ctrl+Alt+B（唤醒主窗口）");
+        }
+        if !failed.is_empty() {
+            let msg = format!("全局热键被其它程序占用：{}", failed.join("、"));
+            crate::io::append_log(&crate::storage_models::LogLine {
+                at: crate::util::now_ms(),
+                kind: "hotkey".into(),
+                msg: msg.clone(),
+            });
+            crate::app::with(|st| st.status = msg);
+        }
     }
 }
 

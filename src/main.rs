@@ -104,6 +104,11 @@ fn run() -> Result<(), String> {
     gui::MainUi::build()?;
     let hwnd = gui::global_hwnd().ok_or("主窗口未创建")?;
 
+    // 恢复上次的分栏比例
+    wndproc::init_split_ratio_from_prefs();
+    // 应用「自动换行」偏好
+    wndproc::apply_wrap_pref();
+
     // 按偏好应用窗口置顶
     let topmost = app::peek(|st| st.prefs.window_topmost);
     wndproc::apply_window_topmost(hwnd, topmost);
