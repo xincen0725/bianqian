@@ -75,6 +75,7 @@ pub struct Fonts {
     pub h3: w::HFONT,         // 11pt 预览 H3
     pub code: w::HFONT,       // 10pt 等宽
     pub italic: w::HFONT,     // 斜体
+    pub bold_italic: w::HFONT, // 10pt 粗斜体（***粗斜体***）
 }
 
 pub static mut FONTS: Option<Fonts> = None;
@@ -99,6 +100,7 @@ fn init_fonts() {
             h3: make_font("Microsoft YaHei UI", 11, true, false, w::GetDpiForSystem() as i32),
             code: make_font("Consolas", 10, false, false, w::GetDpiForSystem() as i32),
             italic: make_font("Microsoft YaHei UI", 10, false, true, w::GetDpiForSystem() as i32),
+            bold_italic: make_font("Microsoft YaHei UI", 10, true, true, w::GetDpiForSystem() as i32),
         });
     }
 }
@@ -117,18 +119,27 @@ pub fn rebuild_fonts_for_dpi(dpi: i32) {
             h3: make_font("Microsoft YaHei UI", 11, true, false, dpi),
             code: make_font("Consolas", 10, false, false, dpi),
             italic: make_font("Microsoft YaHei UI", 10, false, true, dpi),
+            bold_italic: make_font("Microsoft YaHei UI", 10, true, true, dpi),
         });
         if let Some(old) = f {
-            for h in [old.ui, old.ui_small, old.ui_bold, old.doc_title, old.edit, old.title, old.h2, old.h3, old.code, old.italic] {
+            for h in [old.ui, old.ui_small, old.ui_bold, old.doc_title, old.edit, old.title, old.h2, old.h3, old.code, old.italic, old.bold_italic] {
                 if !h.is_null() { w::DeleteObject(h as w::HGDIOBJ); }
             }
         }
         // 同步把新字体设到系统 EDIT 控件（仅在 UI_BOX 已完成初始化时访问）
+        refresh_control_fonts();
+    }
+}
+
+/// 刷新子控件字体：搜索框用 10pt 界面字体，编辑器用 11pt 编辑字体，两者不能混用
+pub fn refresh_control_fonts() {
+    unsafe {
         if let Some(u) = crate::gui::try_ui() {
-            for h in [u.edit, u.search] {
-                if !h.is_null() && w::IsWindow(h) != 0 {
-                    w::send_msg(h, 0x0030, font_edit() as usize, 1);
-                }
+            if !u.search.is_null() && w::IsWindow(u.search) != 0 {
+                w::send_msg(u.search, w::WM_SETFONT, font_ui() as usize, 1);
+            }
+            if !u.edit.is_null() && w::IsWindow(u.edit) != 0 {
+                w::send_msg(u.edit, w::WM_SETFONT, font_edit() as usize, 1);
             }
         }
     }
@@ -167,6 +178,7 @@ font_getter!(font_h2, h2);
 font_getter!(font_h3, h3);
 font_getter!(font_code, code);
 font_getter!(font_italic, italic);
+font_getter!(font_ui_bold_italic, bold_italic);
 
 pub fn brush_bg() -> w::HBRUSH {
     crate::draw::solid_brush(c_bg())
@@ -191,3 +203,4 @@ pub fn unregister_hotkeys_for(hwnd: w::HWND) {
         let _ = w::UnregisterHotKey(hwnd, HK_SHOW_MAIN);
     }
 }
+

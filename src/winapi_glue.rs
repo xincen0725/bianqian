@@ -371,6 +371,12 @@ pub const WM_CAPTURECHANGED: UINT = 0x0215;
 pub const WM_CONTEXTMENU: UINT = 0x007B;
 pub const WM_HOTKEY: UINT = 0x0312;
 pub const WM_MOUSELEAVE: UINT = 0x02A3;
+pub const WM_QUERYENDSESSION: UINT = 0x0011;
+pub const WM_ENDSESSION: UINT = 0x0016;
+pub const ENDSESSION_CLOSEAPP: u32 = 0x1;
+pub const WM_SETREDRAW: UINT = 0x000B;
+pub const WM_GETFONT: UINT = 0x0031;
+pub const WM_SETFONT: UINT = 0x0030;
 
 // DrawItem 状态
 pub const ODS_SELECTED: u32 = 0x0001;
@@ -451,6 +457,8 @@ pub const BS_PUSHBUTTON: UINT = 0x0000;
 pub const BS_FLAT: UINT = 0x8000;
 
 pub const SS_LEFT: UINT = 0x0000;
+pub const SS_EDITCONTROL: UINT = 0x2000;
+pub const SS_OWNERDRAW: UINT = 0x0000000B;
 pub const SS_SUNKEN: UINT = 0x1000;
 
 // ---------- 编辑控件消息 ----------
@@ -464,6 +472,9 @@ pub const EM_GETTEXTRANGE: UINT = WM_USER + 75;
 pub const EM_GETSEL: UINT = 0x00B0;
 pub const EM_SETSEL: UINT = 0x00B1;
 pub const EM_SCROLLCARET: UINT = 0x00B7;
+pub const EM_LINEINDEX: UINT = 0x00BB;
+pub const EM_LINELENGTH: UINT = 0x00C1;
+pub const EM_GETLINE: UINT = 0x00C4;
 pub const EM_SETSEL_EX: UINT = WM_USER + 55;
 pub const EM_SETREADONLY: UINT = 0x00CF;
 pub const EM_SETBKGNDCOLOR: UINT = WM_USER + 67;
@@ -606,6 +617,7 @@ pub const DT_VCENTER: UINT = 0x00000004;
 pub const DT_SINGLELINE: UINT = 0x00000020;
 pub const DT_NOPREFIX: UINT = 0x00000800;
 pub const DT_WORDBREAK: UINT = 0x00000010;
+pub const DT_CALCRECT: UINT = 0x00000400;
 pub const DT_END_ELLIPSIS: UINT = 0x00008000;
 pub const DT_NOCLIP: UINT = 0x00000100;
 
@@ -666,8 +678,13 @@ pub const NIM_DELETE: UINT = 2;
 pub const NIF_MESSAGE: UINT = 0x00000001;
 pub const NIF_ICON: UINT = 0x00000002;
 pub const NIF_TIP: UINT = 0x00000004;
+pub const NIF_SHOWTIP: UINT = 0x00000080;
+pub const NIM_SETVERSION: UINT = 4;
+pub const NOTIFYICON_VERSION_4: UINT = 4;
 pub const WM_TRAYICON: UINT = WM_APP + 1;
 pub const WM_LBUTTONDBLCLK_TRAY: UINT = 0x0203;
+pub const WS_EX_TOPMOST: DWORD = 0x00000008;
+pub const WS_EX_TOOLWINDOW: DWORD = 0x00000080;
 
 // ---------- 常见错误码 ----------
 pub const ERROR_ALREADY_EXISTS: DWORD = 183;
@@ -688,7 +705,17 @@ unsafe extern "system" {
     pub fn GetTickCount() -> DWORD;
     pub fn LoadLibraryW(lpLibFileName: *const u16) -> HMODULE;
     pub fn MulDiv(nNumber: i32, nNumerator: i32, nDenominator: i32) -> i32;
+    pub fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) -> HANDLE;
+    pub fn CloseHandle(hObject: HANDLE) -> BOOL;
+    pub fn QueryFullProcessImageNameW(
+        hProcess: HANDLE,
+        dwFlags: DWORD,
+        lpExeName: *mut u16,
+        lpdwSize: *mut DWORD,
+    ) -> BOOL;
 }
+
+pub const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -981,10 +1008,11 @@ pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 
 static mut SINGLE_MUTEX: HANDLE = std::ptr::null_mut();
 
-/// 单实例互斥：拿不到就直接退出（返回 false）
-pub fn take_single_instance_mutex() -> bool {
+/// 单实例互斥：锁名由 exe 所在目录的规范化路径决定，不同文件夹的便携副本可同时运行。
+/// 拿不到（本目录已有实例）返回 false。
+pub fn take_single_instance_mutex(key: &str) -> bool {
     unsafe {
-        let name: Vec<u16> = "bianqian_single_instance_v1\0".encode_utf16().collect();
+        let name: Vec<u16> = crate::util::w(key);
         let h = CreateMutexW(std::ptr::null_mut(), 1, name.as_ptr());
         if h.is_null() {
             return true; // 创建失败不阻塞启动
@@ -995,6 +1023,39 @@ pub fn take_single_instance_mutex() -> bool {
         SINGLE_MUTEX = h;
         true
     }
+}
+
+/// 取某个窗口所属进程的可执行文件全路径（用于确认唤醒目标确实是同一份便携副本）
+pub fn window_exe_path(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let mut pid: DWORD = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut sz: DWORD = buf.len() as DWORD;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut sz);
+        CloseHandle(h);
+        if ok == 0 {
+            return None;
+        }
+        buf.truncate(sz as usize);
+        Some(String::from_utf16_lossy(&buf))
+    }
+}
+
+pub fn same_dir(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        let p = std::path::Path::new(s);
+        let d = p.parent().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+        std::fs::canonicalize(&d).map(|c| c.to_string_lossy().to_lowercase()).unwrap_or(d)
+    };
+    norm(a) == norm(b)
 }
 
 /// UTF-8 → null 结尾 UTF-16
@@ -1260,7 +1321,12 @@ unsafe extern "system" {
     pub fn GetKeyState(nVirtKey: i32) -> i16;
     pub fn IsDialogMessageW(hDlg: HWND, lpMsg: *mut MSG) -> BOOL;
     pub fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> HWND;
+    pub fn FindWindowExW(hWndParent: HWND, hWndChildAfter: HWND, lpszClass: *const u16, lpszWindow: *const u16) -> HWND;
     pub fn RegisterWindowMessageW(lpString: *const u16) -> UINT;
     pub fn PtInRect(lprc: *const RECT, pt: POINT) -> BOOL;
     pub fn IsIconic(hWnd: HWND) -> BOOL;
+    pub fn EnumWindows(lpEnumFunc: Option<unsafe extern "system" fn(HWND, LPARAM) -> BOOL>, lParam: LPARAM) -> BOOL;
+    pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut DWORD) -> DWORD;
 }
+
+

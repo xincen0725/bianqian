@@ -17,12 +17,11 @@ mod winapi_glue;
 mod wndproc;
 
 fn main() {
-    if !winapi_glue::take_single_instance_mutex() {
-        // 已有实例在运行：唤醒并激活主窗口，不静默消失
+    // 单实例锁名绑定 exe 所在目录：不同文件夹的便携副本可以同时运行，互不顶掉
+    if !winapi_glue::take_single_instance_mutex(&io::instance_key()) {
+        // 本目录已有实例在运行：唤醒并激活**同目录**那个主窗口
         unsafe {
-            let cls = util::w("BIANQIAN_MAIN");
-            let hwnd = winapi_glue::FindWindowW(cls.as_ptr(), std::ptr::null());
-            if !hwnd.is_null() {
+            if let Some(hwnd) = find_own_main_window() {
                 if winapi_glue::IsIconic(hwnd) != 0 {
                     winapi_glue::ShowWindow(hwnd, winapi_glue::SW_RESTORE);
                 }
@@ -39,6 +38,50 @@ fn main() {
             let log = io::data_dir().join("crash.log");
             let _ = std::fs::create_dir_all(io::data_dir());
             let _ = std::fs::write(log, format!("{} init-error: {e}\n", util::now_ms()));
+        }
+    }
+}
+
+struct FindCtx {
+    class: Vec<u16>,
+    found: winapi_glue::HWND,
+}
+
+unsafe extern "system" fn enum_main_cb(h: winapi_glue::HWND, lp: isize) -> winapi_glue::BOOL {
+    unsafe {
+        let ctx = &mut *(lp as *mut FindCtx);
+        let mut buf = [0u16; 64];
+        let n = winapi_glue::GetClassNameW(h, buf.as_mut_ptr(), 64);
+        if n <= 0 {
+            return 1;
+        }
+        let cls = String::from_utf16_lossy(&buf[..n as usize]);
+        if cls != String::from_utf16_lossy(&ctx.class[..ctx.class.len().saturating_sub(1)]) {
+            return 1;
+        }
+        if winapi_glue::IsWindowVisible(h) == 0 {
+            return 1;
+        }
+        // 只认「exe 目录与自己相同」的实例，绝不把别人目录里的窗口提到前台
+        let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        if let Some(other) = winapi_glue::window_exe_path(h) {
+            if winapi_glue::same_dir(&other, &exe) {
+                ctx.found = h;
+                return 0;
+            }
+        }
+        1
+    }
+}
+
+fn find_own_main_window() -> Option<winapi_glue::HWND> {
+    unsafe {
+        let mut ctx = FindCtx { class: util::w("BIANQIAN_MAIN"), found: std::ptr::null_mut() };
+        winapi_glue::EnumWindows(Some(enum_main_cb), &mut ctx as *mut FindCtx as isize);
+        if ctx.found.is_null() {
+            None
+        } else {
+            Some(ctx.found)
         }
     }
 }
@@ -62,7 +105,7 @@ fn run() -> Result<(), String> {
     let hwnd = gui::global_hwnd().ok_or("主窗口未创建")?;
 
     // 按偏好应用窗口置顶
-    let topmost = app::with(|st| st.prefs.window_topmost);
+    let topmost = app::peek(|st| st.prefs.window_topmost);
     wndproc::apply_window_topmost(hwnd, topmost);
 
     tray::install(hwnd);
@@ -77,6 +120,7 @@ fn run() -> Result<(), String> {
         io::save_index(&st.index);
         st.save_prefs();
     });
+    quicknote::destroy_if_any();
     controls::unregister_hotkeys_for(hwnd);
     tray::remove(hwnd);
 

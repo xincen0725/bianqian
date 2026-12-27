@@ -204,7 +204,8 @@ impl MainUi {
             let ed_x = list_w + 1;
             let ed_total_w = (rc.w() - ed_x).max(120);
             let doc_h = dpi_scale(crate::draw::DOCBAR_H);
-            w::MoveWindow(self.docbar, ed_x, TOOLBAR_H, ed_total_w, doc_h, 1);
+            // 这里必须用缩放后的 toolbar_h，裸用 TOOLBAR_H 在高 DPI 下会把 docbar 叠进工具栏
+            w::MoveWindow(self.docbar, ed_x, toolbar_h, ed_total_w, doc_h, 1);
             w::ShowWindow(self.docbar, w::SW_SHOW);
 
             let content_top = toolbar_h + doc_h;
@@ -231,6 +232,8 @@ impl MainUi {
                     w::MoveWindow(self.edit, ed_x, content_top, ed_total_w, ed_h, 1);
                 }
             }
+            // 布局变化后请求主窗口整窗重绘：配合类样式 CS_HREDRAW|CS_VREDRAW 彻底消除残影/双按钮
+            w::InvalidateRect(self.hwnd, std::ptr::null(), 0);
         }
     }
 

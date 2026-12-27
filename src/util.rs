@@ -119,8 +119,40 @@ fn clean_tag(raw: &str) -> Option<String> {
     }
 }
 
+/// 一行是否属于缩进代码块（4 空格或 Tab 起头）
+fn is_indented_code_line(line: &str) -> bool {
+    line.starts_with("    ") || line.starts_with('\t')
+}
+
+/// 把行内代码片段（成对反引号）替换为等长空格，保证字节下标不变，便于后续按位置扫描标签
+fn mask_inline_code(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out: Vec<char> = line.chars().collect();
+    let mut ticks: Vec<usize> = Vec::new();
+    for (ci, ch) in line.chars().enumerate() {
+        if ch == '`' {
+            ticks.push(ci);
+        }
+    }
+    if ticks.len() < 2 {
+        return line.to_string();
+    }
+    let _ = bytes;
+    let mut i = 0usize;
+    while i + 1 < ticks.len() {
+        let (a, b) = (ticks[i], ticks[i + 1]);
+        for slot in out.iter_mut().take(b).skip(a + 1) {
+            if *slot != ' ' {
+                *slot = ' ';
+            }
+        }
+        i += 2;
+    }
+    out.into_iter().collect()
+}
+
 /// 从正文中解析 #标签（支持行内任意位置、中文标点分隔；# 后带空格的是 Markdown 标题，不算标签）。
-/// 跳过围栏代码块，最多返回 64 个标签。
+/// 跳过围栏代码块、4 空格缩进代码块与行内代码，最多返回 64 个标签。
 pub fn parse_tags_from_body(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut in_code = false;
@@ -130,59 +162,170 @@ pub fn parse_tags_from_body(text: &str) -> Vec<String> {
             in_code = !in_code;
             continue;
         }
-        if in_code {
+        if in_code || is_indented_code_line(raw_line) {
             continue;
         }
-        let chars: Vec<(usize, char)> = raw_line.char_indices().collect();
-        let mut i = 0usize;
-        while i < chars.len() {
-            let (byte_pos, ch) = chars[i];
-            let prev_ok = if i == 0 {
-                true
-            } else {
-                let p = chars[i - 1].1;
-                p.is_whitespace()
-                    || matches!(
-                        p,
-                        '(' | '（' | '[' | '【' | '，' | '。' | '、' | ',' | '.' | '；' | ';' | '：' | ':' | '>' | '|'
-                    )
-            };
-            if ch == '#' && prev_ok {
-                let after_pos = byte_pos + ch.len_utf8();
-                let rest_str = &raw_line[after_pos..];
-                let end_rel = rest_str
-                    .find(|c: char| {
-                        c.is_whitespace()
-                            || matches!(
-                                c,
-                                ',' | '，' | '.' | '。' | '、' | ';' | '；' | '!' | '！' | '?' | '？'
-                                    | ')' | '）' | ']' | '】' | '|' | ':'
-                            )
-                    })
-                    .unwrap_or(rest_str.len());
-                let candidate = &rest_str[..end_rel];
-                if !candidate.is_empty() && !candidate.starts_with('#') {
-                    // Markdown 标题（如 "# 标题"）在 # 后紧跟空格，已被 end_rel=0 排除
-                    if let Some(t) = clean_tag(candidate) {
-                        if !out.contains(&t) {
-                            out.push(t);
-                            if out.len() >= 64 {
-                                return out;
-                            }
-                        }
-                    }
-                }
-            }
-            i += 1;
+        let masked_line = mask_inline_code(raw_line);
+        scan_tags_in_line(&masked_line, &mut out);
+        if out.len() >= 64 {
+            return out;
         }
     }
     let _ = is_tag_token_char_boundary;
     out
 }
 
+fn scan_tags_in_line(raw_line: &str, out: &mut Vec<String>) {
+    let chars: Vec<(usize, char)> = raw_line.char_indices().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (byte_pos, ch) = chars[i];
+        let prev_ok = if i == 0 {
+            true
+        } else {
+            let p = chars[i - 1].1;
+            p.is_whitespace()
+                || matches!(
+                    p,
+                    '(' | '（' | '[' | '【' | '，' | '。' | '、' | ',' | '.' | '；' | ';' | '：' | ':' | '>' | '|'
+                )
+        };
+        if ch == '#' && prev_ok {
+            let after_pos = byte_pos + ch.len_utf8();
+            let rest_str = &raw_line[after_pos..];
+            let end_rel = rest_str
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            ',' | '，' | '.' | '。' | '、' | ';' | '；' | '!' | '！' | '?' | '？'
+                                | ')' | '）' | ']' | '】' | '|' | ':'
+                        )
+                })
+                .unwrap_or(rest_str.len());
+            let candidate = &rest_str[..end_rel];
+            if !candidate.is_empty() && !candidate.starts_with('#') {
+                // Markdown 标题（如 "# 标题"）在 # 后紧跟空格，已被 end_rel=0 排除
+                if let Some(t) = clean_tag(candidate) {
+                    if !out.contains(&t) {
+                        out.push(t);
+                        if out.len() >= 64 {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
 /// 兼容首行标签解析的入口
 pub fn parse_tags(line: &str) -> Vec<String> {
     parse_tags_from_body(line)
+}
+
+/// 在一行内定位 `#tag` token 的字符区间（返回 (hash 字符下标, 结束字符下标 exclusive)）
+fn find_tag_token(line: &str, tag: &str) -> Option<(usize, usize)> {
+    let masked = mask_inline_code(line);
+    let chars: Vec<(usize, char)> = masked.char_indices().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (byte_pos, ch) = chars[i];
+        let prev_ok = if i == 0 {
+            true
+        } else {
+            let p = chars[i - 1].1;
+            p.is_whitespace()
+                || matches!(
+                    p,
+                    '(' | '（' | '[' | '【' | '，' | '。' | '、' | ',' | '.' | '；' | ';' | '：' | ':' | '>' | '|'
+                )
+        };
+        if ch == '#' && prev_ok {
+            let after_pos = byte_pos + ch.len_utf8();
+            let rest_str = &masked[after_pos..];
+            let end_rel = rest_str
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            ',' | '，' | '.' | '。' | '、' | ';' | '；' | '!' | '！' | '?' | '？'
+                                | ')' | '）' | ']' | '】' | '|' | ':'
+                        )
+                })
+                .unwrap_or(rest_str.len());
+            let candidate = &rest_str[..end_rel];
+            if let Some(t) = clean_tag(candidate) {
+                if t == tag {
+                    let hash_char = i;
+                    let end_char = i + 1 + rest_str[..end_rel].chars().count();
+                    return Some((hash_char, end_char));
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 精确移除正文中的 `#tag` token：只删 token 本身与紧邻的一段空白，绝不重排其它字符
+/// （行首缩进、行内连续空格、列表对齐全部原样保留）。返回 (新正文, 是否有改动)。
+pub fn remove_tags_tokens(body: &str, tags: &[String]) -> (String, bool) {
+    if tags.is_empty() {
+        return (body.to_string(), false);
+    }
+    let had_trailing_nl = body.ends_with('\n');
+    let mut changed = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_code = false;
+    for raw_line in body.split('\n') {
+        let trimmed_start = raw_line.trim_start();
+        if trimmed_start.starts_with("```") {
+            in_code = !in_code;
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+        if in_code || is_indented_code_line(raw_line) {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+        let mut line_chars: Vec<char> = raw_line.chars().collect();
+        let mut line_changed = false;
+        // 同一行可能多次出现，逐个类别删除
+        for tag in tags {
+            loop {
+                let cur: String = line_chars.iter().collect();
+                let Some((hs, he)) = find_tag_token(&cur, tag) else { break };
+                // 依次删除 he-1 ..= hs；若 token 前是空白且后面还有内容，顺手吃掉一个前置空格
+                let mut start = hs;
+                let mut end = he;
+                if end < line_chars.len() && line_chars[end] == ' ' {
+                    end += 1;
+                } else if start > 0 && line_chars[start - 1] == ' ' {
+                    start -= 1;
+                }
+                line_chars.drain(start..end);
+                line_changed = true;
+                changed = true;
+            }
+        }
+        if line_changed {
+            let new_line: String = line_chars.into_iter().collect();
+            // 该行只剩空白且原本就是纯标签行时，整行删掉，避免留下空行
+            if new_line.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(new_line);
+        } else {
+            out_lines.push(raw_line.to_string());
+        }
+    }
+    let mut joined = out_lines.join("\n");
+    if had_trailing_nl && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    (joined, changed)
 }
 
 /// 去掉标签 token 后的纯标题文字
@@ -208,7 +351,15 @@ fn strip_tag_tokens(s: &str) -> String {
 
 /// 标题 = 第一个非空且非纯标签行的文字，去掉前导 # 与行尾标签
 pub fn derive_title(text: &str) -> String {
+    let mut in_code = false;
     for raw in text.lines() {
+        if raw.trim_start().starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            continue;
+        }
         let l = raw.trim();
         if l.is_empty() {
             continue;
@@ -250,9 +401,10 @@ pub fn from_w(ptr: *const u16) -> String {
     }
 }
 
-/// 摘要：跳过纯标签行与第一个非空标题行（避免和卡片标题重复），取后续正文首行纯文本。
+/// 摘要：只在首行确实是标题行（`#` 开头）或与卡片标题相同时跳过它，其余情况取首行正文。
 pub fn snippet(body: &str, cap: usize) -> String {
     let mut in_code = false;
+    let title = derive_title(body);
     let mut skipped_title = false;
     for line in body.lines() {
         let l = line.trim();
@@ -260,7 +412,7 @@ pub fn snippet(body: &str, cap: usize) -> String {
             in_code = !in_code;
             continue;
         }
-        if l.is_empty() || in_code {
+        if l.is_empty() || in_code || is_indented_code_line(line) {
             continue;
         }
         if l.chars().all(|c| c == '-' || c == '=') && l.len() >= 3 {
@@ -269,12 +421,11 @@ pub fn snippet(body: &str, cap: usize) -> String {
         if l.split_whitespace().all(|p| p.starts_with('#') && p.len() > 1) {
             continue;
         }
-        // 首行标题（如 "# 标题"）与卡片标题重复时跳过它；除非剥掉标签后为空
         if !skipped_title {
             skipped_title = true;
-            let l_head = l.trim_start_matches('#').trim_start();
-            if !strip_tag_tokens(l_head).is_empty() {
-                // 对 txt 首行即标题的情况同样跳过，摘要取第二行起正文
+            let is_heading = l.starts_with('#');
+            let plain = strip_tag_tokens(l.trim_start_matches('#').trim_start());
+            if is_heading || plain.trim() == title {
                 continue;
             }
         }

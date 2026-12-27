@@ -5,6 +5,8 @@ pub enum Span {
     Text(String),
     Bold(String),
     Italic(String),
+    /// ***粗斜体***
+    BoldItalic(String),
     Strike(String),
     Code(String),
     Link(String, String), // 显示文字, URL
@@ -29,6 +31,7 @@ pub fn parse(text: &str) -> Vec<Block> {
 
     let mut quote_buf: Vec<Vec<Span>> = Vec::new();
     let mut para_lines: Vec<String> = Vec::new();
+    let mut indent_code: Vec<String> = Vec::new();
 
     fn flush_para(out: &mut Vec<Block>, lines: &mut Vec<String>) {
         if !lines.is_empty() {
@@ -42,17 +45,40 @@ pub fn parse(text: &str) -> Vec<Block> {
             out.push(Block::Quote(std::mem::take(q)));
         }
     }
+    fn flush_indent_code(out: &mut Vec<Block>, lines: &mut Vec<String>) {
+        if !lines.is_empty() {
+            out.push(Block::Code(std::mem::take(lines), String::new()));
+        }
+    }
+    fn is_indented(line: &str) -> bool {
+        line.starts_with("    ") || line.starts_with('\t')
+    }
+    /// 去掉缩进代码块的前 4 空格 / 1 个 Tab
+    fn strip_indent(line: &str) -> String {
+        if let Some(rest) = line.strip_prefix('\t') {
+            rest.to_string()
+        } else if let Some(rest) = line.strip_prefix("    ") {
+            rest.to_string()
+        } else {
+            line.to_string()
+        }
+    }
 
-    for raw in text.lines() {
+    let all_lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
+    while i < all_lines.len() {
+        let raw = all_lines[i];
+        i += 1;
         let line = raw.trim_end_matches('\r');
 
         if line.trim_start().starts_with("```") {
+            flush_para(&mut out, &mut para_lines);
+            flush_quote(&mut out, &mut quote_buf);
+            flush_indent_code(&mut out, &mut indent_code);
             if in_code {
                 out.push(Block::Code(std::mem::take(&mut code_lines), std::mem::take(&mut code_lang)));
                 in_code = false;
             } else {
-                flush_para(&mut out, &mut para_lines);
-                flush_quote(&mut out, &mut quote_buf);
                 let rest = line.trim_start().trim_start_matches('`');
                 code_lang = rest.trim().to_string();
                 in_code = true;
@@ -64,11 +90,30 @@ pub fn parse(text: &str) -> Vec<Block> {
             continue;
         }
 
+        // 4 空格 / Tab 缩进代码块（内部不再解析任何 Markdown 语法）
+        if is_indented(line) {
+            flush_para(&mut out, &mut para_lines);
+            flush_quote(&mut out, &mut quote_buf);
+            indent_code.push(strip_indent(line));
+            continue;
+        }
+        flush_indent_code(&mut out, &mut indent_code);
+
         let t = line.trim();
 
         if t.is_empty() {
             flush_para(&mut out, &mut para_lines);
             flush_quote(&mut out, &mut quote_buf);
+            continue;
+        }
+
+        // Setext 标题：上一行普通文本 + 本行全 = 或全 -（必须早于 is_rule 判定）
+        if !para_lines.is_empty() && is_setext_underline(t) {
+            let level: u8 = if t.starts_with('=') { 1 } else { 2 };
+            let joined = para_lines.join(" ");
+            para_lines.clear();
+            flush_quote(&mut out, &mut quote_buf);
+            out.push(Block::Heading(level, inline(joined.trim())));
             continue;
         }
 
@@ -106,10 +151,24 @@ pub fn parse(text: &str) -> Vec<Block> {
     if in_code {
         out.push(Block::Code(code_lines, code_lang));
     }
+    flush_indent_code(&mut out, &mut indent_code);
     flush_para(&mut out, &mut para_lines);
     flush_quote(&mut out, &mut quote_buf);
 
     out
+}
+
+/// Setext 下划线：整行只有 `=` 或只有 `-`（至少一个字符，允许行尾空白）
+fn is_setext_underline(t: &str) -> bool {
+    if t.is_empty() {
+        return false;
+    }
+    let all_eq = t.chars().all(|c| c == '=');
+    if all_eq {
+        return true;
+    }
+    // 只含 '-' 且长度 >= 2 才当 Setext 下划线；单 '-' 更像分隔/列表残留
+    t.len() >= 2 && t.chars().all(|c| c == '-')
 }
 
 fn is_rule(t: &str) -> bool {
@@ -126,12 +185,33 @@ fn parse_heading(line: &str) -> Option<(u8, &str)> {
     let n = t.chars().take_while(|c| *c == '#').count();
     if n >= 1 && n <= 6 && t[n..].starts_with(' ') {
         let body = t[n..].trim();
-        // 去掉可选的尾部闭合 #（标准 ATX 闭合序列，如 "# 标题 #"）
+        // 去掉尾部闭合 # 序列：按 CommonMark，只有「# 前紧邻空格」的尾部 # 才是闭合标记。
+        // 因此 "# C#" 的正文是 "C#"，"## 标题 ##" 的正文是 "标题"。
         let trimmed = body.trim_end();
-        let body = trimmed.trim_end_matches('#').trim_end();
+        let body = strip_closing_hashes(trimmed);
         Some((n as u8, body))
     } else {
         None
+    }
+}
+
+/// 仅当尾部 `#` 串之前是空白时才剥掉它；否则原样返回（保住 C#、F# 这类正文）
+fn strip_closing_hashes(s: &str) -> &str {
+    let trimmed = s.trim_end();
+    let without_hash = trimmed.trim_end_matches('#');
+    if without_hash.len() == trimmed.len() {
+        // 尾部没有 #
+        return trimmed;
+    }
+    if without_hash.is_empty() {
+        // 整行都是 #（例如 "###"）：不当作标题正文处理
+        return trimmed;
+    }
+    let last = without_hash.chars().last();
+    if last.map(|c| c.is_whitespace()).unwrap_or(false) {
+        without_hash.trim_end()
+    } else {
+        trimmed
     }
 }
 
@@ -206,6 +286,18 @@ fn inline(s: &str) -> Vec<Span> {
             continue;
         }
         if c == '*' {
+            if i + 2 < n && chars[i + 1] == '*' && chars[i + 2] == '*' {
+                // ***粗斜体***
+                if let Some(end) = find_seq(i + 3, &['*', '*', '*']) {
+                    if end > i + 3 {
+                        push_plain!();
+                        let inner: String = chars[i + 3..end].iter().collect();
+                        out.push(Span::BoldItalic(inner));
+                        i = end + 3;
+                        continue;
+                    }
+                }
+            }
             if i + 1 < n && chars[i + 1] == '*' {
                 if let Some(end) = find_seq(i + 2, &['*', '*']) {
                     if end > i + 2 {

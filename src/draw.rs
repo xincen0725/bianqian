@@ -3,7 +3,7 @@ use crate::app;
 use crate::controls as C;
 use crate::mdview::{Block, Span};
 use crate::winapi_glue as w;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------
@@ -189,11 +189,13 @@ fn draw_icon(hdc: w::HDC, action: ToolAction, cx: i32, cy: i32, color: u32) {
             line(hdc, cx, cy - 6, cx, cy + 6, color, 2);
         }
         ToolAction::Pin => {
-            line(hdc, cx - 4, cy - 5, cx + 4, cy - 5, color, 2);
-            line(hdc, cx - 3, cy - 3, cx + 3, cy - 3, color, 2);
-            line(hdc, cx - 3, cy - 4, cx - 1, cy + 2, color, 2);
-            line(hdc, cx + 3, cy - 4, cx + 1, cy + 2, color, 2);
-            line(hdc, cx, cy + 2, cx, cy + 7, color, 1);
+            // 图钉：头部横条 + 两侧收窄 + 针身 + 落地短横，比原来的漏斗形易辨认
+            line(hdc, cx - 5, cy - 6, cx + 5, cy - 6, color, 2);
+            line(hdc, cx - 5, cy - 6, cx - 2, cy, color, 1);
+            line(hdc, cx + 5, cy - 6, cx + 2, cy, color, 1);
+            line(hdc, cx - 2, cy, cx + 2, cy, color, 1);
+            line(hdc, cx, cy, cx, cy + 7, color, 2);
+            line(hdc, cx - 3, cy + 7, cx + 3, cy + 7, color, 1);
         }
         ToolAction::Color => {
             let r = w::RECT { left: cx - 6, top: cy - 6, right: cx + 6, bottom: cy + 6 };
@@ -227,9 +229,10 @@ fn draw_icon(hdc: w::HDC, action: ToolAction, cx: i32, cy: i32, color: u32) {
             ellipse(hdc, &r, color, color);
         }
         ToolAction::Topmost => {
-            line(hdc, cx - 5, cy + 4, cx, cy - 4, color, 2);
-            line(hdc, cx, cy - 4, cx + 5, cy + 4, color, 2);
-            line(hdc, cx - 5, cy + 7, cx + 5, cy + 7, color, 1);
+            // 窗口置顶：矩形窗口轮廓 + 顶部加粗横条，表示压在最上层
+            let r = w::RECT { left: cx - 6, top: cy - 5, right: cx + 6, bottom: cy + 5 };
+            frame_rect(hdc, &r, color);
+            line(hdc, cx - 6, cy - 5, cx + 6, cy - 5, color, 3);
         }
         ToolAction::MoreMenu => {
             for dx in [-6, 0, 6] {
@@ -366,6 +369,12 @@ pub struct CardView {
 thread_local! {
     static CARD_VIEWS: RefCell<Vec<CardView>> = const { RefCell::new(Vec::new()) };
     static CARD_ITEM_H: std::cell::Cell<i32> = const { std::cell::Cell::new(88) };
+    /// 当前是否为紧凑密度。不能再用「缩放后的像素高 < 80」判断（125% DPI 下 ds(68)=85 会误判）
+    static CARD_IS_COMPACT: std::cell::Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn is_compact_list() -> bool {
+    CARD_IS_COMPACT.with(|c| c.get())
 }
 
 pub fn rebuild_card_cache() {
@@ -388,6 +397,7 @@ pub fn rebuild_card_cache() {
         (list, st.prefs.compact_list)
     });
     CARD_ITEM_H.with(|h| h.set(note_item_height(compact)));
+    CARD_IS_COMPACT.with(|c| c.set(compact));
     CARD_VIEWS.with(|c| *c.borrow_mut() = items);
 }
 
@@ -424,7 +434,7 @@ pub fn card_item_rect(idx: usize, list_w: i32, scroll_y: i32) -> w::RECT {
 pub fn draw_card_list(hdc: w::HDC, client_rc: &w::RECT, selected_idx: i32, hover_idx: i32, scroll_y: i32) {
     fill_color(hdc, client_rc, C::c_list_bg());
     let count = card_views_len();
-    let compact = CARD_ITEM_H.with(|h| h.get()) < 80;
+    let compact = is_compact_list();
 
     if count == 0 {
         draw_empty_state(hdc, client_rc);
@@ -549,56 +559,81 @@ fn draw_card_item(hdc: w::HDC, card: &w::RECT, note: &CardView, selected: bool, 
         if selected { C::c_accent_dark() } else { C::c_text() },
     );
 
-    // 第 2 行：标签胶囊
+    // 第 2 行：标签胶囊。紧凑模式把标签当成摘要行的行内前缀（最多 1 个 + 计数），
+    // 把整块竖直空间让给摘要，保证 68px 卡片里摘要仍能显示两行。
     let tag_top = card.top + sc(28);
     let mut px = pad_l;
+    let mut inline_tag_prefix = String::new();
     if !note.deleted && !note.tags.is_empty() {
-        let mut shown_count = 0usize;
-        for (ti, t) in note.tags.iter().enumerate() {
-            let tag_disp = format!("#{t}");
-            let tw = measure(hdc, small, &tag_disp);
-            let pw = tw + sc(12);
-            let is_last = ti == note.tags.len() - 1;
-            if px + pw > pad_r && (!is_last || note.tags.len() - shown_count > 1) {
-                break;
-            }
-            if px + pw > pad_r && is_last {
-                break;
-            }
-            let pill = w::RECT { left: px, top: tag_top, right: px + pw, bottom: tag_top + sc(20) };
-            round_rect(hdc, &pill, sc(5), C::c_accent_bg(), C::c_accent_border());
-            text_rect_font(hdc, small, &pill, &tag_disp, w::DT_CENTER | w::DT_VCENTER | w::DT_SINGLELINE, C::c_accent_dark());
-            px += pw + sc(4);
-            shown_count += 1;
-            if px > pad_r - sc(28) {
-                break;
-            }
-        }
-        if shown_count < note.tags.len() {
-            let remain = note.tags.len() - shown_count;
-            let s = format!("+{remain}");
-            let pw = measure(hdc, small, &s) + sc(10);
-            if px + pw <= pad_r + sc(8) {
+        if compact {
+            inline_tag_prefix = if note.tags.len() == 1 {
+                format!("#{}", note.tags[0])
+            } else {
+                format!("#{} +{}", note.tags[0], note.tags.len() - 1)
+            };
+        } else {
+            let mut shown_count = 0usize;
+            for (ti, t) in note.tags.iter().enumerate() {
+                let tag_disp = format!("#{t}");
+                let tw = measure(hdc, small, &tag_disp);
+                let pw = tw + sc(12);
+                let is_last = ti == note.tags.len() - 1;
+                if px + pw > pad_r && (!is_last || note.tags.len() - shown_count > 1) {
+                    break;
+                }
+                if px + pw > pad_r && is_last {
+                    break;
+                }
                 let pill = w::RECT { left: px, top: tag_top, right: px + pw, bottom: tag_top + sc(20) };
-                round_rect(hdc, &pill, sc(5), C::c_panel(), C::c_border());
-                text_rect_font(hdc, small, &pill, &s, w::DT_CENTER | w::DT_VCENTER | w::DT_SINGLELINE, C::c_dim());
+                round_rect(hdc, &pill, sc(5), C::c_accent_bg(), C::c_accent_border());
+                text_rect_font(hdc, small, &pill, &tag_disp, w::DT_CENTER | w::DT_VCENTER | w::DT_SINGLELINE, C::c_accent_dark());
+                px += pw + sc(4);
+                shown_count += 1;
+                if px > pad_r - sc(28) {
+                    break;
+                }
+            }
+            if shown_count < note.tags.len() {
+                let remain = note.tags.len() - shown_count;
+                let s = format!("+{remain}");
+                let pw = measure(hdc, small, &s) + sc(10);
+                if px + pw <= pad_r + sc(8) {
+                    let pill = w::RECT { left: px, top: tag_top, right: px + pw, bottom: tag_top + sc(20) };
+                    round_rect(hdc, &pill, sc(5), C::c_panel(), C::c_border());
+                    text_rect_font(hdc, small, &pill, &s, w::DT_CENTER | w::DT_VCENTER | w::DT_SINGLELINE, C::c_dim());
+                }
             }
         }
     }
 
-    // 第 3 行：摘要
-    let sr_top = if compact {
-        if note.tags.is_empty() { card.top + sc(30) } else { card.top + sc(50) }
-    } else {
-        tag_top + sc(23)
-    };
-    let sr = w::RECT { left: pad_l, top: sr_top, right: pad_r, bottom: (sr_top + sc(20)).min(card.bottom - sc(4)) };
-    if sr.bottom > sr.top + 8 {
-        text_rect_font(
-            hdc, small, &sr, &note.summary,
-            w::DT_LEFT | w::DT_SINGLELINE | w::DT_END_ELLIPSIS | w::DT_VCENTER,
-            C::c_dim(),
-        );
+    // 第 3 行：摘要。紧凑模式最多两行（行高按小字号实际字高 + 行距算），
+    // 舒适模式保持单行。标签在紧凑模式下作为摘要首行的行内前缀，不再单独占一行。
+    let sr_top = if compact { card.top + sc(30) } else { tag_top + sc(23) };
+    let inner_h = (card.bottom - sc(4) - sr_top).max(0);
+    if inner_h > 8 {
+        let line_h = (measure_line_h(hdc, small) + sc(2)).max(sc(11));
+        let lines = if compact { ((inner_h / line_h).max(1)).min(2) } else { 1 };
+        let sr = w::RECT { left: pad_l, top: sr_top, right: pad_r, bottom: sr_top + line_h * lines };
+        let mut text = note.summary.clone();
+        if !inline_tag_prefix.is_empty() {
+            text = format!("{inline_tag_prefix}  {text}");
+        }
+        let flags = w::DT_LEFT | w::DT_TOP | w::DT_WORDBREAK | w::DT_END_ELLIPSIS | if lines <= 1 { w::DT_SINGLELINE } else { 0 };
+        text_rect_font(hdc, small, &sr, &text, flags, C::c_dim());
+    }
+}
+
+/// 量一行文字的实际像素高（不再靠常量猜，DPI 与字体会同步变化）
+fn measure_line_h(hdc: w::HDC, font: w::HFONT) -> i32 {
+    unsafe {
+        let old = w::SelectObject(hdc, font as w::HGDIOBJ);
+        let mut sz: w::SIZE = std::mem::zeroed();
+        let probe: Vec<u16> = "国".encode_utf16().collect();
+        w::GetTextExtentPoint32W(hdc, probe.as_ptr(), probe.len() as i32, &mut sz);
+        if !old.is_null() {
+            w::SelectObject(hdc, old);
+        }
+        if sz.cy > 0 { sz.cy } else { ds(13) }
     }
 }
 
@@ -1041,6 +1076,11 @@ fn draw_inline_lines(
             Span::Italic(t) => {
                 for ch in t.chars() {
                     items.push(ChStyle { ch, font: C::font_italic(), color: C::c_dim(), bg: false, underline: false, strike: false, url: None });
+                }
+            }
+            Span::BoldItalic(t) => {
+                for ch in t.chars() {
+                    items.push(ChStyle { ch, font: C::font_ui_bold_italic(), color: default_color, bg: false, underline: false, strike: false, url: None });
                 }
             }
             Span::Strike(t) => {

@@ -1,24 +1,65 @@
 // 系统托盘图标、提示与右键菜单
 use crate::winapi_glue as w;
+use std::cell::Cell;
 
-static mut ICON_INSTALLED: bool = false;
+thread_local! {
+    static ICON_INSTALLED: Cell<bool> = const { Cell::new(false) };
+}
 
-pub fn install(hwnd: w::HWND) {
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetProcAddress(hModule: *mut std::ffi::c_void, lpProcName: *const u8) -> *mut std::ffi::c_void;
+}
+
+fn notify_icon(op: w::UINT, hwnd: w::HWND) -> bool {
     unsafe {
         let mut nid: w::NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<w::NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
         nid.uID = 1;
-        nid.uFlags = w::NIF_MESSAGE | w::NIF_ICON | w::NIF_TIP;
-        nid.uCallbackMessage = w::WM_TRAYICON;
-        let exe_icon = load_app_icon();
-        nid.hIcon = exe_icon;
-        let tip: Vec<u16> = "便签 (单击显示主窗口，右键菜单)".encode_utf16().chain(std::iter::once(0)).collect();
-        nid.szTip[..tip.len().min(128)].copy_from_slice(&tip[..tip.len().min(128)]);
-        ICON_INSTALLED = w::Shell_NotifyIconW(w::NIM_ADD, &nid) != 0;
-        if ICON_INSTALLED {
-            crate::app::with(|st| st.tray_on = st.prefs.close_to_tray);
+        if op != w::NIM_DELETE {
+            nid.uFlags = w::NIF_MESSAGE | w::NIF_ICON | w::NIF_TIP | w::NIF_SHOWTIP;
+            nid.uCallbackMessage = w::WM_TRAYICON;
+            nid.hIcon = load_app_icon();
+            let tip: Vec<u16> = "便签 (单击显示主窗口，右键菜单)".encode_utf16().chain(std::iter::once(0)).collect();
+            nid.szTip[..tip.len().min(128)].copy_from_slice(&tip[..tip.len().min(128)]);
         }
+        w::Shell_NotifyIconW(op, &nid) != 0
+    }
+}
+
+fn set_icon_version(hwnd: w::HWND) {
+    unsafe {
+        let mut nid: w::NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<w::NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uTimeoutOrVersion = w::NOTIFYICON_VERSION_4;
+        let _ = w::Shell_NotifyIconW(w::NIM_SETVERSION, &nid);
+    }
+}
+
+pub fn install(hwnd: w::HWND) {
+    let ok = notify_icon(w::NIM_ADD, hwnd);
+    ICON_INSTALLED.with(|c| c.set(ok));
+    if ok {
+        set_icon_version(hwnd);
+        crate::app::with(|st| st.tray_on = st.prefs.close_to_tray);
+    }
+}
+
+/// 资源管理器重启后系统会广播 TaskbarCreated：重新挂一次图标，避免图标永久消失
+pub fn reinstall(hwnd: w::HWND) {
+    let was = ICON_INSTALLED.with(|c| c.get());
+    if !was {
+        install(hwnd);
+        return;
+    }
+    // 旧图标句柄已随 explorer 退出失效，NIM_MODIFY 不一定成功，直接重加更稳
+    let ok = notify_icon(w::NIM_ADD, hwnd);
+    ICON_INSTALLED.with(|c| c.set(ok));
+    if ok {
+        set_icon_version(hwnd);
     }
 }
 
@@ -45,27 +86,51 @@ pub fn load_app_icon() -> w::HICON {
     }
 }
 
-pub fn remove(hwnd: w::HWND) {
+/// 深色弹出菜单：调用 uxtheme 的序号导出（135=SetPreferredAppMode, 136=FlushMenuThemes）。
+/// 旧系统没有这两个导出，全部失败时静默降级为系统默认菜单。
+pub fn apply_dark_menu(dark: bool) {
     unsafe {
-        if ICON_INSTALLED {
+        let dll = w::LoadLibraryW(crate::util::w("uxtheme.dll").as_ptr());
+        if dll.is_null() {
+            return;
+        }
+        let set_mode = GetProcAddress(dll, 135usize as *const u8);
+        let flush = GetProcAddress(dll, 136usize as *const u8);
+        if !set_mode.is_null() {
+            let f: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set_mode);
+            // 0=Default, 1=AllowDark, 2=ForceDark, 3=ForceLight
+            let mode = if dark { 2 } else { 3 };
+            let _ = f(mode);
+        }
+        if !flush.is_null() {
+            let f: unsafe extern "system" fn() = std::mem::transmute(flush);
+            f();
+        }
+    }
+}
+
+pub fn remove(hwnd: w::HWND) {
+    if ICON_INSTALLED.with(|c| c.get()) {
+        unsafe {
             let mut nid: w::NOTIFYICONDATAW = std::mem::zeroed();
             nid.cbSize = std::mem::size_of::<w::NOTIFYICONDATAW>() as u32;
             nid.hWnd = hwnd;
             nid.uID = 1;
             w::Shell_NotifyIconW(w::NIM_DELETE, &nid);
-            ICON_INSTALLED = false;
         }
+        ICON_INSTALLED.with(|c| c.set(false));
     }
 }
 
 /// 托盘右键菜单：显示 / 新建便签(md) / 新建记事(txt) / 退出
 pub fn popup(hwnd: w::HWND) {
     unsafe {
+        apply_dark_menu(crate::controls::is_dark());
         let menu = w::CreatePopupMenu();
         if menu.is_null() {
             return;
         }
-        let close_to_tray = crate::app::with(|st| st.prefs.close_to_tray);
+        let close_to_tray = crate::app::peek(|st| st.prefs.close_to_tray);
         let s0 = w::w("显示主窗口 (Ctrl+Alt+B)");
         let s1 = w::w("新建便签 (md)");
         let s2 = w::w("新建记事 (txt)");

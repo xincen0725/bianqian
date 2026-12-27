@@ -6,17 +6,45 @@ use std::cell::RefCell;
 
 thread_local! {
     static STATE: RefCell<Option<State>> = RefCell::new(None);
+    /// 进入 app::with 的嵌套深度，仅用于在调试构建里早发现重入（release 下无副作用）
+    static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 pub fn install(s: State) {
     STATE.with(|c| *c.borrow_mut() = Some(s));
 }
 
+/// 取全局状态。**绝不允许在闭包内部再次调用 app::with**（RefCell 会二次可变借用直接 panic，
+/// 而 release 配 panic=abort 会当场终止进程）。需要嵌套取值的场景请先在闭包外取好值再进闭包。
 pub fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    DEPTH.with(|d| d.set(d.get() + 1));
+    let r = STATE.with(|c| match c.try_borrow_mut() {
+        Ok(mut b) => f(b.as_mut().expect("state 未安装")),
+        Err(_) => {
+            debug_assert!(false, "app::with 发生嵌套可变借用：请在闭包外先取值");
+            panic!("app::with 嵌套借用");
+        }
+    });
+    DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    r
+}
+
+/// 只读访问：与 with 的区别是绝不产生可变借用，可在其它只读闭包内部安全嵌套调用。
+pub fn peek<T>(f: impl FnOnce(&State) -> T) -> T {
     STATE.with(|c| {
-        let mut b = c.borrow_mut();
-        f(b.as_mut().expect("state 未安装"))
+        let b = c.borrow();
+        f(b.as_ref().expect("state 未安装"))
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// 没有待保存内容
+    Nothing,
+    /// 已成功写盘
+    Saved,
+    /// 写盘失败（原文件与历史备份已保护，正文仍在内存）
+    Failed,
 }
 
 fn file_signature(n: &Note) -> Option<(i64, u64)> {
@@ -111,49 +139,58 @@ impl State {
         self.index.notes.iter_mut().find(|n| n.file == file)
     }
 
-    pub fn open_note(&mut self, file: &str) {
-        if let Some(n) = self.note_by_file(file).cloned() {
-            if n.deleted {
-                return;
-            }
-            match io::read_body_checked(&n) {
-                Ok(body) => {
-                    self.open_file = Some(file.to_string());
-                    self.body = body.clone();
-                    self.last_written_body = body;
-                    self.body_dirty = false;
-                    self.undo_placeholder();
-                    self.disk_sig = file_signature(&n);
+    /// 打开便签。已打开同一条时不重复读盘，避免把编辑器缓冲覆盖掉。
+    pub fn open_note(&mut self, file: &str) -> bool {
+        if self.open_file.as_deref() == Some(file) && !self.trash_view {
+            return true;
+        }
+        let Some(n) = self.note_by_file(file).cloned() else {
+            return false;
+        };
+        if n.deleted {
+            return false;
+        }
+        match io::read_body_checked(&n) {
+            Ok(body) => {
+                self.open_file = Some(file.to_string());
+                self.body = body.clone();
+                self.last_written_body = body;
+                self.body_dirty = false;
+                self.disk_sig = file_signature(&n);
+                if self.status.starts_with("读取失败") {
                     self.status = "就绪".into();
                 }
-                Err(e) => {
-                    self.status = format!("读取失败（未载入，原文件保持不变）: {e}");
-                }
+                true
+            }
+            Err(e) => {
+                self.status = format!("读取失败（未载入，原文件保持不变）: {e}");
+                false
             }
         }
     }
-
-    fn undo_placeholder(&mut self) {}
 
     fn set_saved_status(&mut self, ok: bool) {
         if ok {
             self.last_saved_ms = util::now_ms();
             self.status = format!("已保存 {}", util::format_clock(self.last_saved_ms));
         } else {
-            self.status = "写盘失败（原文件与历史备份已保护）".into();
+            self.status = "写盘失败（原文件与历史备份已保护，正文仍在编辑器中）".into();
         }
     }
 
     /// 提交编辑器正文到磁盘（不改文件名；外部修改先备份到历史再写盘，绝不让任何字节无声消失）
-    pub fn commit_body(&mut self) -> bool {
+    pub fn commit_body(&mut self) -> CommitOutcome {
         let Some(file) = self.open_file.clone() else {
-            return false;
+            return CommitOutcome::Nothing;
         };
         let Some(note) = self.note_by_file(&file).cloned() else {
-            return false;
+            return CommitOutcome::Nothing;
         };
+        if note.deleted {
+            return CommitOutcome::Nothing;
+        }
         if !self.body_dirty {
-            return false;
+            return CommitOutcome::Nothing;
         }
         let body_lf = util::normalize_newlines(&self.body);
 
@@ -177,7 +214,7 @@ impl State {
             self.disk_sig = cur_sig;
             io::save_index(&self.index);
             self.set_saved_status(true);
-            return true;
+            return CommitOutcome::Saved;
         }
 
         // 先把覆盖前的旧正文写入按便签分目录的历史快照
@@ -185,7 +222,7 @@ impl State {
 
         if io::write_body(&note, &body_lf).is_err() {
             self.set_saved_status(false);
-            return false;
+            return CommitOutcome::Failed;
         }
 
         self.body = body_lf.clone();
@@ -193,12 +230,22 @@ impl State {
         self.last_written_body = body_lf.clone();
         Self::refresh_note_metadata_static(&mut self.index, &file, &body_lf, true);
         io::save_index(&self.index);
-        self.disk_sig = file_signature(&note).or_else(|| {
-            self.note_by_file(&file).and_then(file_signature)
-        });
+        self.disk_sig = file_signature(&note).or_else(|| self.note_by_file(&file).and_then(file_signature));
         self.rebuild_items();
         self.set_saved_status(true);
-        true
+        CommitOutcome::Saved
+    }
+
+    /// 上下文切换门禁：只有在「没有待保存内容」或「已成功写盘」时才允许继续。
+    /// 返回 Err(原因) 时调用方必须放弃本次切换（换便签 / 改筛选 / 关闭窗口）。
+    pub fn prepare_switch(&mut self) -> Result<(), String> {
+        match self.commit_body() {
+            CommitOutcome::Failed => {
+                self.status = "保存失败：已取消本次切换，未保存内容仍在编辑器里".into();
+                Err(self.status.clone())
+            }
+            _ => Ok(()),
+        }
     }
 
     fn refresh_note_metadata_static(index: &mut Index, file: &str, body_lf: &str, update_time: bool) {
@@ -245,15 +292,14 @@ impl State {
             return (false, None);
         }
         if self.body_dirty {
-            return (false, Some("磁盘文件已被外部修改（保存时将自动备份外部版本）".into()));
+            return (false, Some("磁盘文件已被外部修改：保存时会先把外部版本留档，不会静默覆盖".into()));
         }
         self.open_note(&file);
         (true, Some("已从磁盘同步外部最新修改".into()))
     }
 
     pub fn new_note(&mut self, kind: &str) -> Option<String> {
-        let template = if kind == "txt" { "" } else { "" };
-        let n = io::create_note("未命名便签", kind, template).ok()?;
+        let n = io::create_note("未命名便签", kind, "").ok()?;
         self.index.notes.push(n.clone());
         self.rebuild_items();
         self.trash_view = false;
@@ -262,17 +308,24 @@ impl State {
         Some(n.file)
     }
 
-    /// 软删除当前便签（正文移入回收站，可恢复/可撤销）
-    pub fn delete_by_file(&mut self, file: &str) -> Option<String> {
-        if let Some(n) = self.note_by_file(file) {
-            if !n.deleted {
-                let _ = io::move_note_to_trash(n);
-            }
+    /// 软删除：先把正文移入回收站，**只有移动成功才**把索引标记为已删除。
+    /// 移动失败时保留原状态并返回错误，避免索引与文件状态分裂。
+    pub fn delete_by_file(&mut self, file: &str) -> Result<(), String> {
+        let Some(n) = self.note_by_file(file).cloned() else {
+            return Err("便签不存在".into());
+        };
+        if n.deleted {
+            return Err("该便签已在回收站".into());
+        }
+        if let Err(e) = io::move_note_to_trash(&n) {
+            let msg = format!("移入回收站失败：{e}（正文原样保留在 notes\\ 里）");
+            self.status = msg.clone();
+            return Err(msg);
         }
         let now = util::now_ms();
-        if let Some(n) = self.note_mut_by_file(file) {
-            n.deleted = true;
-            n.deleted_at = now;
+        if let Some(m) = self.note_mut_by_file(file) {
+            m.deleted = true;
+            m.deleted_at = now;
         }
         if self.open_file.as_deref() == Some(file) {
             self.open_file = None;
@@ -285,100 +338,113 @@ impl State {
         self.rebuild_items();
         io::save_index(&self.index);
         self.status = "已移入回收站（可从回收站恢复）".into();
-        Some(file.to_string())
+        Ok(())
     }
 
-    pub fn restore_note(&mut self, file: &str) -> bool {
+    /// 从回收站恢复：只有正文确实回到 notes\ 时才翻转索引
+    pub fn restore_note(&mut self, file: &str) -> Result<(), String> {
         let Some(n) = self.note_by_file(file).cloned() else {
-            return false;
+            return Err("便签不存在".into());
         };
-        if io::restore_note_from_trash(&n).is_err() {
-            self.status = "恢复失败：无法写回文件".into();
-            return false;
+        if !n.deleted {
+            return Err("该便签不在回收站".into());
         }
-        if let Some(m) = self.note_mut_by_file(file) {
-            m.deleted = false;
-            m.deleted_at = 0;
-            if n.kind == "md" {
-                let body = io::read_body(&n);
-                m.tags = crate::util::parse_tags_from_body(&body);
-                m.title = crate::util::derive_title(&body);
+        match io::restore_note_from_trash(&n) {
+            Ok(outcome) => {
+                if let Some(m) = self.note_mut_by_file(file) {
+                    m.deleted = false;
+                    m.deleted_at = 0;
+                    if n.kind == "md" {
+                        let body = io::read_body(&n);
+                        m.tags = util::parse_tags_from_body(&body);
+                        m.title = util::derive_title(&body);
+                    }
+                    m.updated = util::now_ms();
+                }
+                self.rebuild_items();
+                io::save_index(&self.index);
+                self.status = match outcome {
+                    io::RestoreOutcome::Moved => "已从回收站恢复".into(),
+                    io::RestoreOutcome::AlreadySame => "已恢复（notes\\ 已有内容一致的正文，回收站副本已清理）".into(),
+                    io::RestoreOutcome::RebuiltFromHistory => "回收站正文已丢失，已用最近历史快照恢复".into(),
+                };
+                Ok(())
+            }
+            Err(e) => {
+                self.status = format!("恢复失败：{e}");
+                Err(self.status.clone())
             }
         }
-        self.rebuild_items();
-        crate::io::save_index(&self.index);
-        self.status = "已从回收站恢复".into();
-        true
     }
 
-    pub fn purge_trash_item(&mut self, file: &str) {
-        if let Some(n) = self.note_by_file(file).cloned() {
-            io::purge_note(&n);
+    pub fn purge_trash_item(&mut self, file: &str) -> Result<(), String> {
+        let Some(n) = self.note_by_file(file).cloned() else {
+            return Err("便签不存在".into());
+        };
+        if !io::purge_note(&n) {
+            let msg = "删除未完成：正文不在回收站（只存在于 notes\\ 里），已保留文件，未删除索引".to_string();
+            self.status = msg.clone();
+            return Err(msg);
         }
-        self.index.notes.retain(|n| n.file != file);
+        self.index.notes.retain(|x| x.file != file);
         io::save_index(&self.index);
         self.status = "已永久删除".into();
+        Ok(())
     }
 
-    pub fn restore_tag_from_note(&mut self, file: &str, tag: &str) {
+    /// 精确移除一条便签正文里的某个 `#tag` token（保留缩进、行内空格与列表对齐），
+    /// 写盘前**无条件**留历史快照。
+    pub fn remove_tag_from_note(&mut self, file: &str, tag: &str) -> Result<(), String> {
+        self.remove_tags_from_note(file, &[tag.to_string()])
+    }
+
+    pub fn remove_tags_from_note(&mut self, file: &str, tags: &[String]) -> Result<(), String> {
+        if tags.is_empty() {
+            return Ok(());
+        }
         let Some(n) = self.note_by_file(file).cloned() else {
-            return;
+            return Err("便签不存在".into());
         };
-        let Ok(mut body) = io::read_body_checked(&n) else {
-            return;
-        };
-        // 在正文里去掉对应的 #tag token
-        let target = format!("#{tag}");
-        let mut new_lines = Vec::new();
-        let mut in_code = false;
-        for line in body.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("```") {
-                in_code = !in_code;
+        let is_open = self.open_file.as_deref() == Some(file) && self.body_dirty;
+        if is_open {
+            // 先把编辑器里未保存的内容落盘，否则下面读到的磁盘版本会把它覆盖掉
+            if self.commit_body() == CommitOutcome::Failed {
+                return Err("当前便签有未保存内容且写盘失败，已取消移除标签".into());
             }
-            if in_code {
-                new_lines.push(line.to_string());
-                continue;
-            }
-            let parts: Vec<&str> = line
-                .split_whitespace()
-                .filter(|p| {
-                    let c = p.trim_end_matches(|c: char| {
-                        matches!(c, ',' | '.' | '，' | '。' | '、' | '!' | '！' | ';' | '；')
-                    });
-                    c != target.as_str()
-                })
-                .collect();
-            new_lines.push(parts.join(" "));
         }
-        body = new_lines.join("\n").trim_start().to_string();
-        let is_open = self.open_file.as_deref() == Some(file);
-        if is_open && self.body_dirty {
-            let _ = self.commit_body();
-        }
-        let Ok(cur_disk) = io::read_body_checked(&n) else {
-            return;
+        let cur_disk = match io::read_body_checked(&n) {
+            Ok(b) => b,
+            Err(e) => return Err(format!("读取正文失败: {e}")),
         };
+        let (body, changed) = util::remove_tags_tokens(&cur_disk, tags);
+        if !changed {
+            return Ok(());
+        }
         io::save_history_snapshot(&n, &cur_disk, &n.kind);
-        if io::write_body(&n, &body).is_ok() {
-            self.sync_note_meta_from_disk(file);
-            if is_open {
-                if let Some(nn) = self.note_by_file(file).cloned() {
-                    self.body = body.clone();
-                    self.last_written_body = body;
-                    self.disk_sig = file_signature(&nn);
-                    self.body_dirty = false;
-                }
-            }
-            if !self.index.notes.iter().any(|x| !x.deleted && x.tags.iter().any(|t| t == tag)) {
-                self.selected_tags.retain(|t| t != tag);
-            }
-            self.status = format!("已移除标签 #{tag}");
+        if let Err(e) = io::write_body(&n, &body) {
+            return Err(format!("写盘失败: {e}"));
         }
+        self.sync_note_meta_from_disk(file);
+        if self.open_file.as_deref() == Some(file) {
+            if let Some(nn) = self.note_by_file(file).cloned() {
+                self.body = body.clone();
+                self.last_written_body = body;
+                self.disk_sig = file_signature(&nn);
+                self.body_dirty = false;
+            }
+        }
+        for t in tags {
+            if !self.index.notes.iter().any(|x| !x.deleted && x.tags.iter().any(|y| y == t)) {
+                self.selected_tags.retain(|x| x != t);
+            }
+        }
+        Ok(())
     }
 
-    /// 重命名：修改元数据标题，同时同步正文首行文字但保留该行上的 #标签，永不改物理文件名
-    pub fn rename_by_file(&mut self, file: &str, new_title: &str) -> bool {
+    /// 重命名：修改元数据标题，同时同步正文首行文字但保留该行上的 #标签，永不改物理文件名。
+    /// 首行不是 `# ` 标题（md）时只在顶部插入标题行，不覆盖原有正文；
+    /// 写盘前**无条件**留历史快照（与最近一版相同则内部自动去重）。
+    pub fn rename_by_file(&mut self, file: &str, new_title: &str) -> Result<(), String> {
         let t = new_title
             .trim()
             .trim_matches(|c| c == '\r' || c == '\n')
@@ -386,27 +452,31 @@ impl State {
             .take(60)
             .collect::<String>();
         if t.is_empty() {
-            return false;
+            return Err("标题不能为空".into());
         }
         let Some(note) = self.note_by_file(file).cloned() else {
-            return false;
+            return Err("便签不存在".into());
         };
         if note.deleted {
-            return false;
+            return Err("回收站里的便签不能重命名".into());
+        }
+        let is_open = self.open_file.as_deref() == Some(file);
+        if is_open && self.body_dirty {
+            if self.commit_body() == CommitOutcome::Failed {
+                return Err("当前便签有未保存内容且写盘失败，已取消重命名".into());
+            }
         }
         let old_disk = io::read_body(&note);
-        let base_body = if self.open_file.as_deref() == Some(file) {
-            self.body.clone()
-        } else {
-            old_disk.clone()
-        };
-        if old_disk != base_body {
-            io::save_history_snapshot(&note, &old_disk, &note.kind);
+        let base_body = if is_open && !self.body_dirty { self.body.clone() } else { old_disk.clone() };
+        // 无条件留档：重命名会改正文首行，必须保证可回退
+        io::save_history_snapshot(&note, &old_disk, &note.kind);
+        let final_body = replace_title_line(&base_body, &t, note.kind == "md");
+        if final_body == base_body {
+            return Err("标题与原首行一致，无需修改".into());
         }
-        let final_body = replace_first_line(&base_body, &t, note.kind == "md");
-        if io::write_body(&note, &final_body).is_err() {
+        if let Err(e) = io::write_body(&note, &final_body) {
             self.set_saved_status(false);
-            return false;
+            return Err(format!("写盘失败: {e}"));
         }
         let tags = if note.kind == "md" {
             util::parse_tags_from_body(&final_body)
@@ -418,12 +488,13 @@ impl State {
             n.title = t.clone();
             n.tags = tags;
             n.updated = now;
+            n.custom_title = true;
         }
         io::save_index(&self.index);
         self.rebuild_items();
         self.sync_open_editor_after_meta_write(file, &final_body);
         self.status = "已重命名".into();
-        true
+        Ok(())
     }
 
     fn sync_open_editor_after_meta_write(&mut self, file: &str, new_body: &str) {
@@ -446,6 +517,7 @@ impl State {
     pub fn toggle_pin_for_file(&mut self, file: &str) {
         if let Some(n) = self.note_mut_by_file(file) {
             n.pinned = !n.pinned;
+            n.updated = util::now_ms();
         }
         self.rebuild_items();
         io::save_index(&self.index);
@@ -463,9 +535,7 @@ impl State {
                     if q.is_empty() {
                         return true;
                     }
-                    q.split_whitespace().all(|kw| {
-                        n.title.to_lowercase().contains(kw)
-                    })
+                    q.split_whitespace().all(|kw| n.title.to_lowercase().contains(kw))
                 })
                 .cloned()
                 .collect();
@@ -552,7 +622,6 @@ impl State {
         self.tag_match_all
     }
 
-
     pub fn save_prefs(&self) {
         io::save_prefs(&self.prefs);
     }
@@ -564,52 +633,79 @@ impl State {
             .map(|n| n.kind == "md" && !n.deleted)
             .unwrap_or(false)
     }
+
+    /// 当前可导出的正文：优先内存里尚未写盘的编辑器内容
+    pub fn export_mem_body(&self) -> Option<(&str, &str)> {
+        self.open_file.as_deref().map(|f| (f, self.body.as_str()))
+    }
 }
 
-fn replace_first_line(body: &str, new_title: &str, is_md: bool) -> String {
-    let lines: Vec<&str> = body.lines().collect();
-    let mut first_idx: Option<usize> = None;
-    for (i, l) in lines.iter().enumerate() {
-        if !l.trim().is_empty() {
-            first_idx = Some(i);
-            break;
+/// 重命名时替换标题行：
+/// - md 且首个非空行本身就是 `# ` ATX 标题 → 原位改标题文字，保留该行已有的 #标签；
+/// - 否则（首行是普通正文、空文档、纯文本）→ 只插入/替换标题行，绝不动原有正文。
+fn replace_title_line(body: &str, new_title: &str, is_md: bool) -> String {
+    let lines: Vec<&str> = body.split('\n').collect();
+    let first_idx = lines.iter().position(|l| !l.trim().is_empty());
+    let had_trailing_nl = body.ends_with('\n');
+
+    let is_atx_heading = match first_idx {
+        Some(i) => {
+            let t = lines[i].trim_start();
+            let n = t.chars().take_while(|c| *c == '#').count();
+            (1..=6).contains(&n) && t[n..].starts_with(' ')
         }
-    }
-    let new_first = if is_md {
-        // 保留原首行中的 #标签
-        let mut tags_part = String::new();
-        if let Some(idx) = first_idx {
-            for t in util::parse_tags(lines[idx]) {
-                tags_part.push_str(&format!(" #{t}"));
-            }
-        }
-        format!("# {new_title}{tags_part}")
-    } else {
-        new_title.to_string()
+        None => false,
     };
-    match first_idx {
-        Some(idx) => {
-            let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
-            for (i, l) in lines.iter().enumerate() {
-                if i == idx {
-                    out.push(new_first.clone());
-                } else {
-                    out.push(l.to_string());
+
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
+    if !is_md {
+        // 纯文本：首行即标题，直接替换；空文档则写入标题
+        match first_idx {
+            Some(idx) => {
+                for (i, l) in lines.iter().enumerate() {
+                    if i == idx {
+                        out.push(new_title.to_string());
+                    } else {
+                        out.push((*l).to_string());
+                    }
                 }
             }
-            let joined = out.join("\n");
-            if body.ends_with('\n') && !joined.is_empty() {
-                format!("{joined}\n")
+            None => out.push(new_title.to_string()),
+        }
+    } else if is_atx_heading {
+        let idx = first_idx.unwrap_or(0);
+        let mut tags_part = String::new();
+        for t in util::parse_tags(lines[idx]) {
+            tags_part.push_str(&format!(" #{t}"));
+        }
+        let new_first = format!("# {new_title}{tags_part}");
+        for (i, l) in lines.iter().enumerate() {
+            if i == idx {
+                out.push(new_first.clone());
             } else {
-                joined
+                out.push((*l).to_string());
             }
         }
-        None => {
-            if is_md {
-                format!("# {new_title}")
-            } else {
-                new_title.to_string()
+    } else {
+        // 首行不是标题：顶部插入标题行，原正文完整保留
+        out.push(format!("# {new_title}"));
+        if body.trim().is_empty() {
+            // 空文档，只留标题
+        } else {
+            out.push(String::new());
+            for l in lines.iter() {
+                out.push((*l).to_string());
             }
         }
     }
+
+    // 去掉末尾因为 split 产生的多余空串，再按原文档是否以换行结尾决定收尾
+    while out.len() > 1 && out.last().map(|s| s.is_empty()).unwrap_or(false) {
+        out.pop();
+    }
+    let mut joined = out.join("\n");
+    if had_trailing_nl && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
 }

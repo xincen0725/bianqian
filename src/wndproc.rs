@@ -39,7 +39,8 @@ pub fn register_classes(hinst: w::HINSTANCE) {
 
         let mk = |name: &str, proc: unsafe extern "system" fn(w::HWND, u32, usize, isize) -> isize, bg: w::HBRUSH, cursor: w::HCURSOR| {
             let mut cls: w::WNDCLASSW = std::mem::zeroed();
-            cls.style = w::CS_DBLCLKS;
+            // CS_HREDRAW | CS_VREDRAW：窗口尺寸变化时整窗重绘，避免工具栏/状态栏留下旧像素残影
+            cls.style = w::CS_DBLCLKS | w::CS_HREDRAW | w::CS_VREDRAW;
             cls.lpfnWndProc = Some(proc);
             cls.hInstance = hinst;
             cls.hCursor = cursor;
@@ -125,6 +126,25 @@ fn set_titlebar_dark(hwnd: w::HWND, dark: bool) {
         // 触发非客户区边框重绘
         w::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, w::SWP_NOMOVE | w::SWP_NOSIZE | w::SWP_NOZORDER | w::SWP_FRAMECHANGED);
     }
+}
+
+/// 对任意窗口（模态对话框、速记窗）应用深色标题栏；与主窗口共用同一套降级策略
+pub fn set_titlebar_dark_pub(hwnd: w::HWND, dark: bool) {
+    unsafe {
+        if hwnd.is_null() || w::IsWindow(hwnd) == 0 {
+            return;
+        }
+        let v: i32 = if dark { 1 } else { 0 };
+        if w::DwmSetWindowAttribute(hwnd, w::DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const i32 as *const std::ffi::c_void, 4) != 0 {
+            let _ = w::DwmSetWindowAttribute(hwnd, 19, &v as *const i32 as *const std::ffi::c_void, 4);
+        }
+        w::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, w::SWP_NOMOVE | w::SWP_NOSIZE | w::SWP_NOZORDER | w::SWP_FRAMECHANGED);
+    }
+}
+
+/// 弹菜单前统一套深色主题（uxtheme 序号调用，旧系统自动降级为浅色菜单）
+pub fn apply_menu_theme() {
+    crate::tray::apply_dark_menu(C::is_dark());
 }
 
 pub fn sanitize_window_pos(x: i32, y: i32, w_px: i32, h_px: i32) -> (i32, i32, i32, i32) {
@@ -256,9 +276,11 @@ pub fn refresh_list(_ui: &MainUi, keep_sel: bool) {
     unsafe { w::InvalidateRect(ui().list, std::ptr::null(), 0); }
 }
 
+/// 提交编辑器正文；返回 true 表示「可以安全继续」（无待存内容或已成功写盘）。
+/// 所有会丢弃编辑器缓冲 / 切换对象 / 关闭窗口的路径都必须先过这道门禁。
 fn fallible_commit_current() -> bool {
     read_editor_to_state();
-    let ok = app::with(|st| st.commit_body());
+    let ok = app::with(|st| st.prepare_switch().is_ok());
     if ok {
         draw::rebuild_card_cache();
         list_select_open_index();
@@ -270,6 +292,9 @@ fn fallible_commit_current() -> bool {
             w::InvalidateRect(ui().hwnd, std::ptr::null(), 0);
         }
         ui().sync_title();
+    } else {
+        // 保存失败：把失败原因顶到状态栏并让主窗口立刻重绘，绝不静默吞掉
+        unsafe { w::InvalidateRect(ui().hwnd, std::ptr::null(), 0); }
     }
     ok
 }
@@ -278,6 +303,25 @@ fn clear_filter_keep_box(filter_keep: Option<String>) {
     SUPPRESS_SEARCH_CHANGE.store(true, Ordering::SeqCst);
     unsafe { w::set_window_text(ui().search, filter_keep.as_deref().unwrap_or("")); }
     SUPPRESS_SEARCH_CHANGE.store(false, Ordering::SeqCst);
+}
+
+/// 只清空右侧编辑区显示（不动磁盘、不动索引）；调用前必须已经通过保存门禁
+fn clear_editor_view() {
+    app::with(|st| {
+        st.open_file = None;
+        st.body.clear();
+        st.body_dirty = false;
+    });
+    fill_editor_from_state();
+}
+
+/// 切换当前打开的便签：先过保存门禁，保存失败就不切（正文仍在编辑器里，不丢稿）
+fn switch_open_note(file: &str, focus_edit_after: bool) -> bool {
+    if !fallible_commit_current() {
+        return false;
+    }
+    open_note_for_ui(file, focus_edit_after);
+    true
 }
 
 /// 保证当前有打开的便签（若当前未打开或不在可见列表内，且可见列表非空，则打开第一条；若可见列表为空则清空右侧）
@@ -291,8 +335,7 @@ fn ensure_open_valid_note() {
         return;
     }
     if let Some(f) = first_vis {
-        fallible_commit_current();
-        open_note_for_ui(&f, false);
+        switch_open_note(&f, false);
     }
 }
 
@@ -313,11 +356,13 @@ fn open_note_for_ui(file: &str, focus_edit_after: bool) {
 fn open_list_index(idx: i32, focus_edit_after: bool) {
     let file = app::with(|st| st.visible().get(idx as usize).map(|n| n.file.clone()));
     let Some(f) = file else { return; };
-    let same = app::with(|st| st.open_file.as_deref() == Some(f.as_str())) && !app::with(|st| st.trash_view);
+    let same = app::peek(|st| st.open_file.as_deref() == Some(f.as_str())) && !app::peek(|st| st.trash_view);
     LIST_SEL.with(|s| s.set(idx));
     if !same {
-        fallible_commit_current();
-        open_note_for_ui(&f, focus_edit_after);
+        if !switch_open_note(&f, focus_edit_after) {
+            unsafe { w::InvalidateRect(ui().list, std::ptr::null(), 0); }
+            return;
+        }
     } else if focus_edit_after {
         unsafe { w::SetFocus(ui().edit); }
     }
@@ -616,11 +661,31 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
             }
             return 0;
         }
+        w::WM_QUERYENDSESSION => {
+            // 关机/注销前先把未保存正文落盘，并明确同意结束会话（返回 0 会阻止关机并弹「正在阻止关机」）
+            let saved = fallible_commit_current();
+            if !saved {
+                ui().set_status("关机前保存失败：原文件与历史备份已保护，正文仍在编辑器中");
+            }
+            handle_session_ending();
+            return 1;
+        }
+        w::WM_ENDSESSION => {
+            if wp != 0 {
+                // 会话确实要结束了：清托盘图标后直接退出，不再走「关闭到托盘」分支
+                handle_session_ending();
+                IS_QUITTING.store(true, Ordering::SeqCst);
+                w::DestroyWindow(hwnd);
+            }
+            return 0;
+        }
         w::WM_CLOSE => {
-            let to_tray = app::with(|st| st.tray_on && st.prefs.close_to_tray);
+            let to_tray = app::peek(|st| st.tray_on && st.prefs.close_to_tray);
             if to_tray && !IS_QUITTING.load(Ordering::SeqCst) {
-                fallible_commit_current();
-                w::ShowWindow(hwnd, w::SW_HIDE);
+                // 隐藏到托盘前先尝试保存；失败时不要藏起来，让用户看到未保存状态
+                if fallible_commit_current() {
+                    w::ShowWindow(hwnd, w::SW_HIDE);
+                }
                 return 0;
             }
             quit_app(hwnd);
@@ -631,7 +696,14 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
             w::KillTimer(hwnd, C::TIMER_AUTOSAVE);
             w::KillTimer(hwnd, C::TIMER_EXTERNAL_POLL);
             w::KillTimer(hwnd, C::TIMER_TOOLTIP);
+            crate::quicknote::destroy_if_any();
             w::PostQuitMessage(0);
+            return 0;
+        }
+        m if m == taskbar_created_msg() && m != 0 => {
+            // 资源管理器重启后系统广播 TaskbarCreated：重新挂上托盘图标，避免图标永久消失
+            crate::tray::reinstall(hwnd);
+            ui().set_status("系统托盘已恢复");
             return 0;
         }
         _ => {}
@@ -643,6 +715,40 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
 
 thread_local! {
     static SPLIT_RATIO: std::cell::Cell<f32> = const { std::cell::Cell::new(0.5) };
+}
+
+static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// 系统「任务栏创建」广播消息号（资源管理器重启后会重新广播，托盘图标需在此重挂）
+fn taskbar_created_msg() -> u32 {
+    let cur = TASKBAR_CREATED.load(Ordering::Relaxed);
+    if cur != 0 {
+        return cur;
+    }
+    unsafe {
+        let m = w::RegisterWindowMessageW(w::w("TaskbarCreated").as_ptr());
+        if m != 0 {
+            TASKBAR_CREATED.store(m, Ordering::Relaxed);
+        }
+        m
+    }
+}
+
+/// 会话即将结束：落盘 + 移除托盘图标，避免关机时留下幽灵图标
+fn handle_session_ending() {
+    let hwnd = match crate::gui::global_hwnd() {
+        Some(h) => h,
+        None => return,
+    };
+    app::with(|st| {
+        if st.body_dirty {
+            st.commit_body();
+        }
+        crate::io::save_index(&st.index);
+        st.save_prefs();
+    });
+    crate::tray::remove(hwnd);
+    crate::quicknote::destroy_if_any();
 }
 
 pub fn current_split_ratio() -> f32 {
@@ -748,16 +854,41 @@ fn draw_statusbar(hdc: w::HDC, rc: &w::RECT) {
     draw::fill_color(hdc, &bar, C::c_toolbar());
     draw::fill_color(hdc, &w::RECT { left: 0, top: bar.top, right: bar.right, bottom: bar.top + 1 }, C::c_border());
 
-    let (dirty, status_txt, filter_txt, sel_tags, trash_view, trash_cnt, total_cnt, cur_chars, last_saved) = app::with(|st| {
-        (st.body_dirty, st.status.clone(), st.filter.clone(), st.selected_tags.clone(), st.trash_view, st.index.notes.iter().filter(|n| n.deleted).count(), st.items.len(), st.body.chars().count(), st.last_saved_ms)
+    let (dirty, status_txt, filter_txt, sel_tags, trash_view, trash_cnt, total_cnt, cur_chars) = app::with(|st| {
+        (st.body_dirty, st.status.clone(), st.filter.clone(), st.selected_tags.clone(), st.trash_view, st.index.notes.iter().filter(|n| n.deleted).count(), st.items.len(), st.body.chars().count())
     });
 
-    // 左侧保存状态点 + 文本
-    let dot_col = if dirty { C::c_warn() } else if status_txt.contains("失败") { C::c_err() } else { C::c_ok() };
+    // 左侧保存状态点 + 文本。
+    // 关键：dirty 时只在状态本身是普通文案时显示「有未保存更改」，
+    // 失败/冲突/外部修改这类警告必须优先显示，不能被保存提示吞掉。
+    let is_warning = status_txt.contains("失败")
+        || status_txt.contains("冲突")
+        || status_txt.contains("外部")
+        || status_txt.contains("未能")
+        || status_txt.contains("取消");
+    let dot_col = if is_warning {
+        C::c_err()
+    } else if dirty {
+        C::c_warn()
+    } else {
+        C::c_ok()
+    };
     draw::ellipse(hdc, &w::RECT { left: sc(12), top: bar.top + sc(9), right: sc(20), bottom: bar.top + sc(17) }, dot_col, dot_col);
-    let shown_status = if dirty { "有未保存更改".to_string() } else { status_txt };
+    let shown_status = if dirty && !is_warning {
+        "有未保存更改".to_string()
+    } else {
+        status_txt
+    };
     let sr = w::RECT { left: sc(26), top: bar.top, right: sc(320), bottom: bar.bottom };
-    draw::text_rect_font(hdc, C::font_small(), &sr, &shown_status, w::DT_LEFT | w::DT_VCENTER | w::DT_SINGLELINE | w::DT_END_ELLIPSIS, C::c_dim());
+    // 警告用错误色，普通状态用次要色
+    draw::text_rect_font(
+        hdc,
+        C::font_small(),
+        &sr,
+        &shown_status,
+        w::DT_LEFT | w::DT_VCENTER | w::DT_SINGLELINE | w::DT_END_ELLIPSIS,
+        if is_warning { C::c_err() } else { C::c_dim() },
+    );
 
     // 中间筛选胶囊条（起点紧贴左侧状态文字实际宽度，不固定留 300px 空白）
     let mut chip_rects: Vec<(w::RECT, u8)> = Vec::new();
@@ -798,11 +929,7 @@ fn draw_statusbar(hdc: w::HDC, rc: &w::RECT) {
     STATUS_CHIP_RECTS.with(|s| *s.borrow_mut() = chip_rects);
 
     // 右侧统计
-    let right_txt = if last_saved > 0 {
-        format!("{} 字  ·  {} 条便签  ·  回收站 {}  (F1 快捷键)", cur_chars, total_cnt, trash_cnt)
-    } else {
-        format!("{} 字  ·  {} 条便签  ·  回收站 {}  (F1 快捷键)", cur_chars, total_cnt, trash_cnt)
-    };
+    let right_txt = format!("{} 字  ·  {} 条便签  ·  回收站 {}", cur_chars, total_cnt, trash_cnt);
     let rr = w::RECT { left: (rc.right - 340).max(cx + 8), top: bar.top, right: rc.right - 12, bottom: bar.bottom };
     draw::text_rect_font(hdc, C::font_small(), &rr, &right_txt, w::DT_RIGHT | w::DT_VCENTER | w::DT_SINGLELINE, C::c_dim());
 }
@@ -1320,16 +1447,15 @@ fn tags_raw_body(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w::LR
                     ui().rebuild_list(true);
                     if !inside {
                         if let Some(fv) = first_vis {
-                            open_note_for_ui(&fv, false);
-                        } else {
-                            app::with(|st| { st.open_file = None; st.body.clear(); st.body_dirty = false; });
-                            fill_editor_from_state();
+                            switch_open_note(&fv, false);
+                        } else if fallible_commit_current() {
+                            clear_editor_view();
                             ui().layout();
                             ui().sync_title();
                         }
                     }
                     unsafe { w::InvalidateRect(hwnd, std::ptr::null(), 0); }
-                    ui().set_status(if app::with(|st| st.tag_match_all) { "多标签筛选：同时满足所选全部标签 (AND)" } else { "多标签筛选：满足任一标签即可 (OR)" });
+                    ui().set_status(if app::peek(|st| st.tag_match_all) { "多标签筛选：同时满足所选全部标签 (AND)" } else { "多标签筛选：满足任一标签即可 (OR)" });
                 }
                 Some(draw::TagHitKind::Header) => {
                     app::with(|st| {
@@ -1350,10 +1476,9 @@ fn tags_raw_body(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w::LR
                     ui().rebuild_list(true);
                     if !open_visible {
                         if let Some(fv) = first_vis {
-                            open_note_for_ui(&fv, false);
-                        } else {
-                            app::with(|st| { st.open_file = None; st.body.clear(); st.body_dirty = false; });
-                            fill_editor_from_state();
+                            switch_open_note(&fv, false);
+                        } else if fallible_commit_current() {
+                            clear_editor_view();
                             ui().layout();
                             ui().sync_title();
                         }
@@ -1374,47 +1499,60 @@ fn tags_raw_body(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w::LR
             0
         }
         w::WM_CONTEXTMENU => {
+            // WM_CONTEXTMENU 的 lParam 是**屏幕坐标**，必须先 ScreenToClient 才能命中标签
             let x = (lp & 0xFFFF) as i16 as i32;
             let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
-            let mut lc = w::POINT { x, y };
-            let (sx, sy);
             unsafe {
+                let mut screen_pt = w::POINT { x, y };
                 if x == -1 && y == -1 {
-                    let mut pt: w::POINT = std::mem::zeroed();
-                    w::GetCursorPos(&mut pt);
-                    sx = pt.x; sy = pt.y;
-                    lc = pt;
-                    w::ScreenToClient(hwnd, &mut lc);
-                } else {
-                    let mut pt = w::POINT { x, y };
-                    w::ClientToScreen(hwnd, &mut pt);
-                    sx = pt.x; sy = pt.y;
+                    // 键盘触发（Shift+F10 / 菜单键）：以当前选中标签附近作为锚点
+                    let mut anchor = w::POINT { x: 20, y: crate::gui::dpi_scale(44) };
+                    w::ClientToScreen(hwnd, &mut anchor);
+                    screen_pt = anchor;
                 }
-                if let Some(draw::TagHitKind::Tag(t)) = draw::tag_at_point(lc.x, lc.y) {
-                    let menu = w::CreatePopupMenu();
-                    let s1 = w::w("筛选此标签");
-                    let s2 = w::w("从所有便签移除该标签");
-                    w::AppendMenuW(menu, w::MF_STRING, 7001, s1.as_ptr());
-                    w::AppendMenuW(menu, w::MF_STRING, 7002, s2.as_ptr());
-                    let cmd = w::TrackPopupMenu(menu, w::TPM_RETURNCMD, sx, sy, 0, hwnd, std::ptr::null());
-                    w::DestroyMenu(menu);
-                    w::PostMessageW(hwnd, w::WM_NULL, 0, 0);
-                    if cmd == 7001 {
-                        app::with(|st| st.toggle_tag_filter(&t));
-                        ui().rebuild_list(true);
-                        unsafe { w::InvalidateRect(hwnd, std::ptr::null(), 0); }
-                    } else if cmd == 7002 && msgbox_yesno_safe(ui().hwnd, "移除标签", &format!("从所有便签中移除 #{t} 标签？（其余正文保留，修改前自动留档历史）")) {
-                        let files: Vec<String> = app::with(|st| st.items.iter().filter(|n| n.tags.contains(&t)).map(|n| n.file.clone()).collect());
-                        for f in &files {
-                            app::with(|st| st.restore_tag_from_note(f, &t));
-                        }
-                        if let Some(open_f) = app::with(|st| st.open_file.clone()) {
-                            open_note_for_ui(&open_f, false);
-                        }
-                        ui().rebuild_tags();
-                        ui().set_status(&format!("已移除标签 #{t}"));
-                    }
+                let mut lc = screen_pt;
+                w::ScreenToClient(hwnd, &mut lc);
+                let hit = draw::tag_at_point(lc.x, lc.y);
+                let tag = match hit {
+                    Some(draw::TagHitKind::Tag(t)) => t,
+                    _ => return 0,
+                };
+                apply_menu_theme();
+                let menu = w::CreatePopupMenu();
+                if menu.is_null() {
                     return 0;
+                }
+                let s1 = w::w("筛选此标签");
+                let s2 = w::w("从所有便签移除该标签");
+                w::AppendMenuW(menu, w::MF_STRING, 7001, s1.as_ptr());
+                w::AppendMenuW(menu, w::MF_STRING, 7002, s2.as_ptr());
+                w::SetForegroundWindow(hwnd);
+                let cmd = w::TrackPopupMenu(menu, w::TPM_RETURNCMD, screen_pt.x, screen_pt.y, 0, hwnd, std::ptr::null());
+                w::DestroyMenu(menu);
+                w::PostMessageW(hwnd, w::WM_NULL, 0, 0);
+                if cmd == 7001 {
+                    app::with(|st| st.toggle_tag_filter(&tag));
+                    ui().rebuild_list(true);
+                    unsafe { w::InvalidateRect(hwnd, std::ptr::null(), 0); }
+                } else if cmd == 7002
+                    && msgbox_yesno_safe(ui().hwnd, "移除标签", &format!("从所有便签中移除 #{tag} 标签？（只删这个标签本身，正文排版与其余内容原样保留，修改前自动留档历史）"))
+                {
+                    let files: Vec<String> = app::peek(|st| st.items.iter().filter(|n| n.tags.contains(&tag)).map(|n| n.file.clone()).collect());
+                    let mut failed: Vec<String> = Vec::new();
+                    for f in &files {
+                        if let Err(e) = app::with(|st| st.remove_tag_from_note(f, &tag)) {
+                            failed.push(format!("{f}: {e}"));
+                        }
+                    }
+                    if let Some(open_f) = app::peek(|st| st.open_file.clone()) {
+                        open_note_for_ui(&open_f, false);
+                    }
+                    ui().rebuild_tags();
+                    if failed.is_empty() {
+                        ui().set_status(&format!("已从 {} 条便签移除标签 #{tag}", files.len()));
+                    } else {
+                        ui().set_status(&format!("移除标签部分失败：{}", failed.join("；")));
+                    }
                 }
             }
             0
@@ -1423,6 +1561,23 @@ fn tags_raw_body(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w::LR
     }
 
     }
+}
+
+thread_local! {
+    /// 预览解析缓存：正文没变就不重新 parse / 重新排版
+    static PREVIEW_CACHE: RefCell<(String, Vec<mdview::Block>)> = const { RefCell::new((String::new(), Vec::new())) };
+}
+
+fn preview_blocks_for(body: &str) -> Vec<mdview::Block> {
+    PREVIEW_CACHE.with(|c| {
+        let mut b = c.borrow_mut();
+        if b.0 == body && !b.1.is_empty() {
+            return b.1.clone();
+        }
+        let blocks = mdview::parse(body);
+        *b = (body.to_string(), blocks.clone());
+        blocks
+    })
 }
 
 fn sync_preview_scrollbar(_hwnd: w::HWND, content_h: i32, view_h: i32) {
@@ -1453,7 +1608,7 @@ fn preview_raw_body(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w:
             let hdc = w::BeginPaint(hwnd, &mut ps);
             unsafe {
                 let crc = w::client_rect(hwnd);
-                if app::with(|st| st.trash_view) {
+                if app::peek(|st| st.trash_view) {
                     draw::fill_color(hdc, &crc, C::c_card());
                     let msg1 = "回收站";
                     let r1 = w::RECT { left: 30, top: 30, right: crc.right - 30, bottom: 70 };
@@ -1471,14 +1626,12 @@ fn preview_raw_body(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w:
                         yy += 32;
                     }
                 } else {
-                    let body = app::with(|st| st.body.clone());
-                    let blocks = mdview::parse(&body);
-                                        let _content_w_guess = (crc.w() - 56).max(80);
-                    let total_h;
-                    // measure_blocks 的折行宽度与 draw_markdown 的 content_w 对齐
+                    // 缓存解析结果：只有正文变化才重新 parse，绘制只排版一次
+                    let body = app::peek(|st| st.body.clone());
+                    let blocks = preview_blocks_for(&body);
                     let avail_w = (crc.w() - 44 - 12).max(80);
                     let cw_real = avail_w.min(820);
-                    total_h = draw::measure_blocks(hdc, cw_real, &blocks) + 28;
+                    let total_h = draw::measure_blocks(hdc, cw_real, &blocks) + 28;
                     sync_preview_scrollbar(hwnd, total_h, crc.h().max(1));
                     let sy = PREVIEW_SCROLL.with(|s| s.get());
                     let mem_dc = w::CreateCompatibleDC(hdc);
@@ -1630,6 +1783,35 @@ fn on_command(hwnd: w::HWND, wp: w::WPARAM, lp: w::LPARAM) -> w::LRESULT {
             4011 => { open_settings_dialog(hwnd); return 0; }
             4012 => { show_shortcuts_help(hwnd); return 0; }
             4009 => { quit_app(hwnd); return 0; }
+            // 以下与列表/标签右键菜单共用同一套业务动作，便于键盘与外部调用；
+            // 与右键菜单保持一致的语义，避免出现「菜单里能做、命令做不到」的分叉
+            5002 => {
+                if app::peek(|st| st.trash_view) {
+                    purge_selected_trash(hwnd);
+                } else if let Some(f) = selected_file_or_open() {
+                    app::with(|st| st.toggle_pin_for_file(&f));
+                    ui().rebuild_list(true);
+                    unsafe { w::InvalidateRect(hwnd, std::ptr::null(), 0); }
+                }
+                return 0;
+            }
+            5201 => { clear_tags_for_open(); return 0; }
+            c if (5100..=5105).contains(&c) => {
+                if let Some(f) = selected_file_or_open() {
+                    app::with(|st| st.set_color_for_file(&f, (c - 5100) as i32));
+                    ui().rebuild_list(true);
+                    unsafe { w::InvalidateRect(hwnd, std::ptr::null(), 0); }
+                }
+                return 0;
+            }
+            5106 => {
+                if let Some(f) = selected_file_or_open() {
+                    app::with(|st| st.set_color_for_file(&f, -1));
+                    ui().rebuild_list(true);
+                    unsafe { w::InvalidateRect(hwnd, std::ptr::null(), 0); }
+                }
+                return 0;
+            }
             _ => {}
         }
     }
@@ -1647,19 +1829,15 @@ fn on_search_changed() {
     ui().rebuild_list(true);
     if !open_in_vis {
         if let Some(ff) = first_file {
-            fallible_commit_current();
-            open_note_for_ui(&ff, false);
+            switch_open_note(&ff, false);
             return;
-        } else {
-            // 0 结果时清空右侧编辑器显示（但不修改原便签数据）
-            app::with(|st| {
-                st.open_file = None;
-                st.body.clear();
-                st.body_dirty = false;
-            });
-            fill_editor_from_state();
-            ui().sync_title();
         }
+        // 0 结果：不要销毁当前编辑器缓冲，只是列表里没有匹配项。
+        // 仍允许用户在编辑器里继续写；正文归属与自动保存路径保持有效。
+        app::with(|st| {
+            st.status = "没有匹配的便签（编辑器内容保持不变，继续输入仍在当前便签上）".into();
+        });
+        unsafe { w::InvalidateRect(ui().hwnd, std::ptr::null(), 0); }
     }
     unsafe { w::InvalidateRect(ui().hwnd, std::ptr::null(), 0); }
 }
@@ -1670,14 +1848,23 @@ fn on_editor_changed(hwnd: w::HWND) {
     }
     app::with(|st| st.body_dirty = true);
     ui().sync_title();
-    unsafe { w::SetTimer(hwnd, C::TIMER_AUTOSAVE, app::with(|st| st.prefs.autosave_ms).clamp(300, 10000) as u32, 0); }
+    // 分栏/预览模式下把文本框内容同步进内存并刷新预览，不必等 1.5s 自动保存写盘
+    let mode = app::peek(|st| st.preview_mode);
+    if mode != 0 {
+        read_editor_to_state();
+        unsafe { w::InvalidateRect(ui().preview, std::ptr::null(), 0); }
+    }
+    unsafe {
+        w::SetTimer(hwnd, C::TIMER_AUTOSAVE, app::with(|st| st.prefs.autosave_ms).clamp(300, 10000) as u32, 0);
+        w::InvalidateRect(ui().hwnd, std::ptr::null(), 0);
+    }
 }
 
 fn autosave_tick(_hwnd: w::HWND) {
     unsafe { w::KillTimer(ui().hwnd, C::TIMER_AUTOSAVE); }
     fallible_commit_current();
     unsafe { w::InvalidateRect(ui().hwnd, std::ptr::null(), 0); }
-    if app::with(|st| st.preview_mode == 2) {
+    if app::peek(|st| st.preview_mode == 2) {
         unsafe { w::InvalidateRect(ui().preview, std::ptr::null(), 0); }
     }
 }
@@ -1691,7 +1878,8 @@ fn poll_external_tick() {
         unsafe { w::InvalidateRect(ui().preview, std::ptr::null(), 0); }
     }
     if let Some(msg) = msg_opt {
-        ui().set_status(&msg);
+        // 走状态栏的「警告位」，普通状态文案不再把冲突/外部修改提示盖掉
+        app::with(|st| st.status = msg);
     }
     unsafe { w::InvalidateRect(ui().hwnd, std::ptr::null(), 0); }
 }
@@ -1734,6 +1922,7 @@ fn toolbar_action(hwnd: w::HWND, action: draw::ToolAction) {
 
 fn selected_file_or_open() -> Option<String> {
     let sel = LIST_SEL.with(|s| s.get());
+    // 注意：本函数自身会用 app::with 取状态，任何调用它的地方都不许再包在 app::with 闭包里
     app::with(|st| {
         if sel >= 0 {
             if let Some(n) = st.visible().get(sel as usize) {
@@ -1742,6 +1931,10 @@ fn selected_file_or_open() -> Option<String> {
         }
         st.open_file.clone()
     })
+}
+
+fn color_of_file(file: &str) -> i32 {
+    app::peek(|st| st.note_by_file(file).map(|n| n.color).unwrap_or(-1))
 }
 
 fn toggle_window_topmost() {
@@ -1782,6 +1975,7 @@ fn cycle_preview(hwnd: w::HWND) {
 
 fn popup_toolbar_menu(hwnd: w::HWND, btn_index: usize, items: &[(usize, &str)], checked: Option<usize>) -> usize {
     unsafe {
+        apply_menu_theme();
         let menu = w::CreatePopupMenu();
         if menu.is_null() { return 0; }
         for (id, label) in items {
@@ -1810,10 +2004,8 @@ fn color_menu(hwnd: w::HWND, btn_index: usize) {
     let items: Vec<(usize, &str)> = vec![
         (3099, "无色"), (3100, "淡蓝"), (3101, "淡绿"), (3102, "淡紫"), (3103, "淡黄"), (3104, "淡红"), (3105, "灰"),
     ];
-    let cur_color = app::with(|st| {
-        let f = selected_file_or_open();
-        f.and_then(|x| st.note_by_file(&x)).map(|n| n.color).unwrap_or(-1)
-    });
+    // 先取文件、再查颜色：绝不在 app::with 闭包里调用会再次 app::with 的 helper
+    let cur_color = selected_file_or_open().map(|x| color_of_file(&x)).unwrap_or(-1);
     let checked = if cur_color < 0 { 3099 } else { 3100 + cur_color as usize };
     let cmd = popup_toolbar_menu(hwnd, btn_index, &items, Some(checked));
     let col = if cmd == 3099 { Some(-1) } else if cmd >= 3100 && cmd <= 3105 { Some((cmd - 3100) as i32) } else { None };
@@ -1821,6 +2013,7 @@ fn color_menu(hwnd: w::HWND, btn_index: usize) {
         if let Some(f) = selected_file_or_open() {
             app::with(|st| st.set_color_for_file(&f, c));
             ui().rebuild_list(true);
+            unsafe { w::InvalidateRect(hwnd, std::ptr::null(), 0); }
         }
     }
 }
@@ -1872,12 +2065,11 @@ pub fn show_shortcuts_help(hwnd: w::HWND) {
 }
 
 fn list_context_menu(hwnd: w::HWND) {
-    let in_trash = app::with(|st| st.trash_view);
-    let cur_color = app::with(|st| {
-        let f = selected_file_or_open();
-        f.and_then(|x| st.note_by_file(&x)).map(|n| n.color).unwrap_or(-1)
-    });
+    let in_trash = app::peek(|st| st.trash_view);
+    // 先取文件、再查颜色，避免在 app::with 闭包里再次 app::with 造成 RefCell 二次可变借用
+    let cur_color = selected_file_or_open().map(|x| color_of_file(&x)).unwrap_or(-1);
     unsafe {
+        apply_menu_theme();
         let menu = w::CreatePopupMenu();
         if menu.is_null() { return; }
         let add = |id: usize, s: &str, checked: bool| {
@@ -1935,17 +2127,30 @@ fn list_context_menu(hwnd: w::HWND) {
 
 fn clear_tags_for_open() {
     let Some(file) = selected_file_or_open() else { return; };
-    let tags = app::with(|st| st.note_by_file(&file).map(|n| n.tags.clone()).unwrap_or_default());
-    for t in &tags {
-        app::with(|st| st.restore_tag_from_note(&file, t));
+    let tags = app::peek(|st| st.note_by_file(&file).map(|n| n.tags.clone()).unwrap_or_default());
+    if tags.is_empty() {
+        ui().set_status("该便签没有标签可清空");
+        return;
     }
-    open_note_for_ui(&file, false);
-    ui().rebuild_tags();
-    ui().set_status(&format!("已清空 {} 个标签（修改前已备份历史）", tags.len()));
+    // 一次调用批量移除全部标签：整篇只读写一次磁盘、只产生一条历史快照
+    match app::with(|st| st.remove_tags_from_note(&file, &tags)) {
+        Ok(()) => {
+            open_note_for_ui(&file, false);
+            ui().refresh_all();
+            ui().set_status(&format!("已清空 {} 个标签（排版原样保留，修改前已留档历史）", tags.len()));
+        }
+        Err(e) => {
+            ui().set_status(&format!("清空标签失败：{e}"));
+        }
+    }
 }
 
 fn toggle_trash_view() {
-    fallible_commit_current();
+    // 进入/退出回收站视图会替换编辑器缓冲，必须先过保存门禁
+    if !fallible_commit_current() {
+        ui().set_status("保存失败：已取消切换回收站视图，未保存内容仍在编辑器里");
+        return;
+    }
     let in_trash = app::with(|st| {
         st.trash_view = !st.trash_view;
         st.trash_view
@@ -1957,6 +2162,7 @@ fn toggle_trash_view() {
         app::with(|st| {
             st.open_file = first_trash.clone();
             st.preview_mode = 0;
+            st.body_dirty = false;
             if let Some(ft) = &first_trash {
                 if let Some(n) = st.note_by_file(ft) {
                     st.body = format!("回收站便签：{}\n\n正文大小 {} 字节。如需查看全文，可点击下方「恢复选中」后再查看。", n.title, crate::io::read_body(n).len());
@@ -1972,8 +2178,7 @@ fn toggle_trash_view() {
         if let Some(f) = first {
             open_note_for_ui(&f, false);
         } else {
-            app::with(|st| { st.open_file = None; st.body.clear(); });
-            fill_editor_from_state();
+            clear_editor_view();
         }
         ui().set_status("已返回便签列表");
     }
@@ -1987,14 +2192,20 @@ fn restore_selected_trash() {
     let target = app::with(|st| {
         st.visible().get(LIST_SEL.with(|s| s.get()).max(0) as usize).map(|n| n.file.clone())
     });
-    if let Some(f) = target {
-        if app::with(|st| st.restore_note(&f)) {
+    let Some(f) = target else {
+        ui().set_status("请先在左侧列表选中要恢复的便签");
+        return;
+    };
+    match app::with(|st| st.restore_note(&f)) {
+        Ok(()) => {
+            let msg = app::peek(|st| st.status.clone());
             ui().rebuild_list(true);
             ui().rebuild_tags();
-            ui().set_status("已从回收站恢复该便签");
+            ui().set_status(&msg);
         }
-    } else {
-        ui().set_status("请先在左侧列表选中要恢复的便签");
+        Err(e) => {
+            ui().set_status(&format!("恢复失败：{e}"));
+        }
     }
 }
 
@@ -2007,14 +2218,26 @@ fn purge_selected_trash(hwnd: w::HWND) {
         return;
     };
     if msgbox_yesno_safe(hwnd, "永久删除", &format!("永久删除「{title}」？\n正文和它的全部历史快照都会被彻底删除，无法恢复！")) {
-        app::with(|st| st.purge_trash_item(&f));
-        ui().rebuild_list(true);
-        ui().set_status("已永久删除该便签");
+        match app::with(|st| st.purge_trash_item(&f)) {
+            Ok(()) => {
+                ui().rebuild_list(true);
+                ui().rebuild_tags();
+                ui().set_status("已永久删除该便签");
+            }
+            Err(e) => {
+                ui().rebuild_list(true);
+                ui().set_status(&format!("删除未完成：{e}"));
+            }
+        }
     }
 }
 
 fn new_note(hwnd: w::HWND, kind: &str) {
-    fallible_commit_current();
+    // 新建会替换编辑器缓冲，必须先过保存门禁
+    if !fallible_commit_current() {
+        ui().set_status("保存失败：已取消新建，未保存内容仍在编辑器里");
+        return;
+    }
     let file = app::with(|st| {
         st.trash_view = false;
         st.filter.clear();
@@ -2035,7 +2258,7 @@ fn new_note(hwnd: w::HWND, kind: &str) {
 }
 
 fn delete_open(hwnd: w::HWND) {
-    if app::with(|st| st.trash_view) {
+    if app::peek(|st| st.trash_view) {
         purge_selected_trash(hwnd);
         return;
     }
@@ -2043,18 +2266,26 @@ fn delete_open(hwnd: w::HWND) {
         ui().set_status("没有可删除的便签");
         return;
     };
-    if app::with(|st| st.open_file.as_deref() == Some(file.as_str()) && st.body_dirty) {
-        fallible_commit_current();
+    if app::peek(|st| st.open_file.as_deref() == Some(file.as_str()) && st.body_dirty) {
+        if !fallible_commit_current() {
+            ui().set_status("保存失败：已取消删除，未保存内容仍在编辑器里");
+            return;
+        }
     }
-    let title = app::with(|st| st.note_by_file(&file).map(|n| n.title.clone()).unwrap_or_default());
+    let title = app::peek(|st| st.note_by_file(&file).map(|n| n.title.clone()).unwrap_or_default());
     if msgbox_yesno_safe(hwnd, "移入回收站", &format!("将「{title}」移入回收站？\n\n回收站会保留 30 天，期间随时可以完整恢复。")) {
-        app::with(|st| { st.delete_by_file(&file); });
-        let next = app::with(|st| st.visible().first().map(|n| n.file.clone()));
+        if let Err(e) = app::with(|st| st.delete_by_file(&file)) {
+            // 移动失败：索引不标记删除，正文原样留在 notes\ 里
+            ui().rebuild_list(true);
+            ui().set_status(&e);
+            return;
+        }
+        let next = app::peek(|st| st.visible().first().map(|n| n.file.clone()));
         if let Some(nf) = next {
             open_note_for_ui(&nf, false);
         } else {
-            app::with(|st| { st.open_file = None; st.body.clear(); st.body_dirty = false; st.preview_mode = 0; });
-            fill_editor_from_state();
+            app::with(|st| st.preview_mode = 0);
+            clear_editor_view();
             ui().layout();
             ui().sync_title();
         }
@@ -2070,16 +2301,22 @@ fn rename_flow(hwnd: w::HWND) {
         ui().set_status("请先选择一条便签");
         return;
     };
-    let cur = app::with(|st| st.note_by_file(&file).map(|n| n.title.clone()).unwrap_or_default());
-    let Some(new_name) = input_box(hwnd, "重命名便签", "新标题（只改标题与正文首行文字，保留 #标签，不改磁盘文件名）：", &cur) else {
+    let cur = app::peek(|st| st.note_by_file(&file).map(|n| n.title.clone()).unwrap_or_default());
+    let Some(new_name) = input_box(hwnd, "重命名便签", "新标题（保留 #标签，正文不覆盖）：", &cur) else {
         return;
     };
     let t = new_name.trim();
     if t.is_empty() { return; }
-    if app::with(|st| st.rename_by_file(&file, t)) {
-        open_note_for_ui(&file, false);
-        ui().refresh_all();
-        ui().set_status("已重命名（文件名保持不变）");
+    match app::with(|st| st.rename_by_file(&file, t)) {
+        Ok(()) => {
+            open_note_for_ui(&file, false);
+            ui().refresh_all();
+            ui().set_status("已重命名（正文首行已更新，修改前已留档历史）");
+        }
+        Err(e) => {
+            ui().refresh_all();
+            ui().set_status(&format!("重命名失败：{e}"));
+        }
     }
 }
 
@@ -2145,20 +2382,29 @@ fn history_flow(hwnd: w::HWND) {
 }
 
 fn export_flow(hwnd: w::HWND) {
-    fallible_commit_current();
+    if !fallible_commit_current() {
+        ui().set_status("保存失败：已取消导出，未保存内容仍在编辑器里");
+        return;
+    }
     let default = crate::io::exe_dir().join(format!("bianqian-backup-{}.json", crate::util::now_ms()));
     let path = save_dialog(hwnd, "导出全部便签", "JSON 备份 (*.json)\0*.json\0\0", &default.to_string_lossy(), "json");
     if path.is_empty() { return; }
-    match crate::io::export_to(std::path::Path::new(&path)) {
-        Ok(()) => ui().set_status(&format!("已导出全部备份到 {path}")),
+    // 导出直接用内存状态（含回收站条目与偏好），不再重读磁盘 index.json
+    let (idx, prefs, mem) = app::peek(|st| (st.index.clone(), st.prefs.clone(), st.export_mem_body().map(|(f, b)| (f.to_string(), b.to_string()))));
+    let mem_ref = mem.as_ref().map(|(f, b)| (f.as_str(), b.as_str()));
+    match crate::io::export_to(std::path::Path::new(&path), &idx, mem_ref, Some(&prefs)) {
+        Ok(()) => ui().set_status(&format!("已导出全部备份（含回收站与偏好）到 {path}")),
         Err(e) => msgbox_info_w(hwnd, "导出失败", &e),
     }
 }
 
 fn export_single_flow(hwnd: w::HWND) {
-    fallible_commit_current();
+    if !fallible_commit_current() {
+        ui().set_status("保存失败：已取消导出，未保存内容仍在编辑器里");
+        return;
+    }
     let Some(file) = selected_file_or_open() else { return; };
-    let Some(note) = app::with(|st| st.note_by_file(&file).cloned()) else { return; };
+    let Some(note) = app::peek(|st| st.note_by_file(&file).cloned()) else { return; };
     let ext = if note.kind == "txt" { "txt" } else { "md" };
     let safe_title: String = note.title.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
     let default_name = crate::io::exe_dir().join(format!("{safe_title}.{ext}"));
@@ -2174,6 +2420,10 @@ fn export_single_flow(hwnd: w::HWND) {
 fn import_flow(hwnd: w::HWND) {
     let path = open_dialog(hwnd, "导入 JSON 备份", "JSON 备份 (*.json)\0*.json\0\0");
     if path.is_empty() { return; }
+    if !fallible_commit_current() {
+        ui().set_status("保存失败：已取消导入，未保存内容仍在编辑器里");
+        return;
+    }
     match crate::io::import_notes_from(std::path::Path::new(&path)) {
         Ok(new_notes) => {
             let n = new_notes.len();
@@ -2310,8 +2560,79 @@ struct ModalState {
     action: i32, // 0=取消, 1=按钮1, 2=按钮2, 3=按钮3
     text_result: String,
     selected_idx: usize,
+    /// 自绘提示条文字（按控件真实字体折行，永不截断）
+    prompt: String,
 }
 
+/// 用控件实际字体的 DC 量出「这段提示按 content_w 折行后」的总高度。
+unsafe fn prompt_height(dlg: w::HWND, text: &str, content_w: i32, pad_v: i32) -> i32 {
+    unsafe {
+        let hdc = w::GetDC(dlg);
+        if hdc.is_null() {
+            return crate::gui::dpi_scale(34);
+        }
+        let old = w::SelectObject(hdc, C::font_ui() as w::HGDIOBJ);
+        let (lines, line_h) = wrap_text_by_font(hdc, text, content_w - pad_v * 2);
+        if !old.is_null() {
+            w::SelectObject(hdc, old);
+        }
+        w::ReleaseDC(dlg, hdc);
+        let h = line_h as i32 * lines.len() as i32 + pad_v * 2;
+        h.max(crate::gui::dpi_scale(26))
+    }
+}
+
+/// 按控件真实字体把文字折成多行（CJK 逐字断行），返回 (行文本, 行高)。
+/// hdc 必须已经 SelectObject 好目标字体，否则量到的是系统默认字体（这正是上一版被截断的原因）。
+unsafe fn wrap_text_by_font(hdc: w::HDC, text: &str, max_w: i32) -> (Vec<String>, u32) {
+    unsafe {
+        let mut line_h: u32 = 0;
+        let measure = |s: &str, h: &mut u32| -> i32 {
+            if s.is_empty() {
+                return 0;
+            }
+            let ws: Vec<u16> = s.encode_utf16().collect();
+            let mut sz: w::SIZE = std::mem::zeroed();
+            w::GetTextExtentPoint32W(hdc, ws.as_ptr(), ws.len() as i32, &mut sz);
+            if sz.cy > *h as i32 {
+                *h = sz.cy as u32;
+            }
+            sz.cx
+        };
+        measure("国Ag", &mut line_h);
+        if line_h == 0 {
+            line_h = crate::gui::dpi_scale(14) as u32;
+        }
+        let max_w = max_w.max(crate::gui::dpi_scale(60));
+
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut cur_w = 0i32;
+        for ch in text.chars() {
+            if ch == '\n' {
+                lines.push(std::mem::take(&mut cur));
+                cur_w = 0;
+                continue;
+            }
+            let mut buf = [0u16; 4];
+            let enc = ch.encode_utf16(&mut buf);
+            let cw = measure(&String::from_utf16_lossy(enc), &mut line_h);
+            if cur_w + cw > max_w && !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+                cur_w = 0;
+            }
+            cur.push(ch);
+            cur_w += cw;
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        (lines, line_h)
+    }
+}
 
 fn build_modal_controls(hwnd: w::HWND) {
     unsafe {
@@ -2322,15 +2643,37 @@ fn build_modal_controls(hwnd: w::HWND) {
 
         match &st.kind {
             DialogKind::Input => {
-                let lbl = w::w("请输入新标题（将保留原有 #标签）：");
-                w::CreateWindowExW(0, w::w("STATIC").as_ptr(), lbl.as_ptr(), w::WS_CHILD | w::WS_VISIBLE, 22, 18, 440, 24, hwnd, std::ptr::null_mut(), inst, std::ptr::null_mut());
-                let ed = w::CreateWindowExW(w::WS_EX_CLIENTEDGE, w::w("EDIT").as_ptr(), w::w(&st.text_result).as_ptr(), w::WS_CHILD | w::WS_VISIBLE | w::WS_TABSTOP | w::ES_LEFT, 22, 52, 436, 32, hwnd, 10 as *mut std::ffi::c_void, inst, std::ptr::null_mut());
-                w::send_msg(ed, 0x0030, C::font_ui() as usize, 1);
+                let sc = |v: i32| crate::gui::dpi_scale(v);
+                let dlg_w = w::client_rect(hwnd).w().max(sc(480));
+                let content_w = (dlg_w - sc(44)).max(sc(200));
+                // 短提示 + 真正的 STATIC + 显式字体 + 实测行高：三重保证不会被截断。
+                // 上一次改用自绘是过度设计（WM_GETTEXT 读不到文字，排查困难），这里回到标准控件。
+                let prompt = "重命名便签（保留 #标签）";
+                st.prompt = prompt.to_string();
+                let lbl_h = prompt_height(hwnd, prompt, content_w, sc(4));
+                let lbl = w::CreateWindowExW(
+                    0, w::w("STATIC").as_ptr(), w::w(prompt).as_ptr(),
+                    w::WS_CHILD | w::WS_VISIBLE | w::SS_LEFT | w::SS_EDITCONTROL,
+                    sc(22), sc(12), content_w, lbl_h, hwnd, 9 as *mut std::ffi::c_void, inst, std::ptr::null_mut(),
+                );
+                // 关键：STATIC 必须显式设置字体。不设字体时它用系统默认 GUI 字体，
+                // 在高 DPI 或用户改过系统字号的环境下会明显偏大，写死的高度就装不下。
+                w::send_msg(lbl, w::WM_SETFONT, C::font_ui() as usize, 1);
+                let ed_top = sc(12) + lbl_h + sc(10);
+                let ed = w::CreateWindowExW(
+                    w::WS_EX_CLIENTEDGE, w::w("EDIT").as_ptr(), w::w(&st.text_result).as_ptr(),
+                    w::WS_CHILD | w::WS_VISIBLE | w::WS_TABSTOP | w::ES_LEFT | w::ES_AUTOHSCROLL,
+                    sc(22), ed_top, content_w, sc(32),
+                    hwnd, 10 as *mut std::ffi::c_void, inst, std::ptr::null_mut(),
+                );
+                w::send_msg(ed, w::WM_SETFONT, C::font_ui() as usize, 1);
                 w::send_msg(ed, w::EM_SETMARGINS, w::EC_LEFTMARGIN | w::EC_RIGHTMARGIN, (10 & 0xFFFF) | ((10 & 0xFFFF) << 16));
+                // 必须在保存原过程之后再设置，否则重命名框无法输入任何字符
                 let old = w::SetWindowLongPtrW(ed, w::GWL_WNDPROC, modal_edit_raw as *const () as isize);
-                let _ = old;
-                create_modal_buttons(hwnd, inst, &[("确定", 1), ("取消", 0)], 244, 108);
+                MODAL_OLD_PROC.with(|p| p.set(old));
+                create_modal_buttons(hwnd, inst, &[("确定", 1), ("取消", 0)], (dlg_w - sc(236)).max(sc(120)), ed_top + sc(32) + sc(16));
                 w::send_msg(ed, w::EM_SETSEL, 0, -1isize);
+                w::SetFocus(ed);
             }
             DialogKind::History { snaps } => {
                 create_modal_buttons(hwnd, inst, &[
@@ -2432,12 +2775,17 @@ unsafe extern "system" fn modal_edit_raw(hwnd: w::HWND, msg: u32, wp: w::WPARAM,
     unsafe { modal_edit_raw_impl(hwnd, msg, wp, lp) }
 }
 
+thread_local! {
+    /// 模态输入框 EDIT 的原窗口过程；丢掉它会让 EDIT 完全失去文本处理（无法打字/退格/粘贴）
+    static MODAL_OLD_PROC: Cell<isize> = const { Cell::new(0) };
+}
+
 fn modal_edit_raw_impl(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w::LRESULT {
-    unsafe {
     unsafe {
         if msg == w::WM_KEYDOWN {
             if wp as u32 == w::VK_RETURN {
                 let parent = w::GetParent(hwnd);
+                // 用 PostMessage 而不是直接 DestroyWindow，让 EDIT 先把输入法组字提交完
                 w::PostMessageW(parent, w::WM_COMMAND, 100, 0);
                 return 0;
             } else if wp as u32 == w::VK_ESCAPE {
@@ -2446,9 +2794,12 @@ fn modal_edit_raw_impl(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) ->
                 return 0;
             }
         }
-        w::DefWindowProcW(hwnd, msg, wp, lp)
-    }
-
+        let old = MODAL_OLD_PROC.with(|p| p.get());
+        if old != 0 {
+            w::CallWindowProcW(old, hwnd, msg, wp, lp)
+        } else {
+            w::DefWindowProcW(hwnd, msg, wp, lp)
+        }
     }
 }
 
@@ -2649,13 +3000,17 @@ fn center_dialog_on_parent(parent: w::HWND, dlg: w::HWND, w_px: i32, h_px: i32) 
 }
 
 pub fn input_box(parent: w::HWND, title: &str, prompt: &str, initial: &str) -> Option<String> {
-    let mut st = ModalState { kind: DialogKind::Input, action: 0, text_result: initial.to_string(), selected_idx: 0 };
+    let mut st = ModalState { kind: DialogKind::Input, action: 0, text_result: initial.to_string(), selected_idx: 0, prompt: String::new() };
     unsafe {
         let inst = w::GetModuleHandleW(std::ptr::null());
         let t = w::w(title);
-        let hwnd = w::CreateWindowExW(0, w::w(CLS_DIALOG).as_ptr(), t.as_ptr(), w::WS_OVERLAPPED | w::WS_CAPTION | w::WS_SYSMENU, 0, 0, 480, 196, parent, w::NULL_MENU, inst, &mut st as *mut ModalState as *mut std::ffi::c_void);
+        let sc = |v: i32| crate::gui::dpi_scale(v);
+        let dlg_w = sc(520);
+        let dlg_h = sc(236);
+        let hwnd = w::CreateWindowExW(0, w::w(CLS_DIALOG).as_ptr(), t.as_ptr(), w::WS_OVERLAPPED | w::WS_CAPTION | w::WS_SYSMENU, 0, 0, dlg_w, dlg_h, parent, w::NULL_MENU, inst, &mut st as *mut ModalState as *mut std::ffi::c_void);
         if hwnd.is_null() { return None; }
-        center_dialog_on_parent(parent, hwnd, 480, 196);
+        center_dialog_on_parent(parent, hwnd, dlg_w, dlg_h);
+        crate::wndproc::set_titlebar_dark_pub(hwnd, C::is_dark());
         // 在显示前填充提示文案（覆写 WM_CREATE 默认提示标签）
         fill_static_label(hwnd, 1, prompt);
         let ed = w::GetDlgItem(hwnd, 10);
@@ -2665,40 +3020,62 @@ pub fn input_box(parent: w::HWND, title: &str, prompt: &str, initial: &str) -> O
     }
 }
 
+/// 把提示文案写入提示条（控件 id=9）：显式设字体 + 按实测高度重排，并按差值下移输入框与按钮。
+/// 这样换更长的文案、或系统默认字体更大，都不会出现文字被截断。
 fn fill_static_label(dlg: w::HWND, _nth: usize, text: &str) {
-    struct Acc { count: usize, target: w::HWND }
-    unsafe extern "system" fn cb(h: w::HWND, lp: isize) -> w::BOOL {
-        enum_static_cb(h, lp)
-    }
-    fn enum_static_cb(h: w::HWND, lp: isize) -> w::BOOL {
-        unsafe {
-            let acc = &mut *(lp as *mut Acc);
-            let mut buf = [0u16; 32];
-            w::GetClassNameW(h, buf.as_mut_ptr(), 32);
-            let cls = String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(32)]);
-            if cls == "Static" {
-                acc.count += 1;
-                if acc.count == 1 && acc.target.is_null() {
-                    acc.target = h;
-                    return 0;
-                }
-            }
-            1
-        }
-    }
-    let mut acc = Acc { count: 0, target: std::ptr::null_mut() };
     unsafe {
-        w::EnumChildWindows(dlg, Some(cb), &mut acc as *mut Acc as isize);
-        if !acc.target.is_null() {
-            w::set_window_text(acc.target, text);
+        let sc = |v: i32| crate::gui::dpi_scale(v);
+        let lbl = w::GetDlgItem(dlg, 9);
+        if lbl.is_null() {
+            return;
         }
+        w::set_window_text(lbl, text);
+        w::send_msg(lbl, w::WM_SETFONT, C::font_ui() as usize, 1);
+        let mut lr: w::RECT = std::mem::zeroed();
+        w::GetWindowRect(lbl, &mut lr);
+        let content_w = lr.right - lr.left;
+        let new_h = prompt_height(dlg, text, content_w, sc(4));
+        let old_h = lr.bottom - lr.top;
+        w::SetWindowPos(lbl, std::ptr::null_mut(), 0, 0, content_w, new_h,
+                        w::SWP_NOMOVE | w::SWP_NOZORDER);
+        let st_ptr = w::GetWindowLongPtrW(dlg, w::GWLP_USERDATA) as *mut ModalState;
+        if !st_ptr.is_null() {
+            (*st_ptr).prompt = text.to_string();
+        }
+        let delta = new_h - old_h;
+        if delta != 0 {
+            let ed = w::GetDlgItem(dlg, 10);
+            if !ed.is_null() {
+                let mut er: w::RECT = std::mem::zeroed();
+                w::GetWindowRect(ed, &mut er);
+                w::MapWindowPoints(std::ptr::null_mut(), dlg, &mut er as *mut w::RECT as *mut w::POINT, 2);
+                w::SetWindowPos(ed, std::ptr::null_mut(), er.left, er.top + delta, 0, 0,
+                                w::SWP_NOSIZE | w::SWP_NOZORDER);
+            }
+            for id in [100i32, 101i32] {
+                let b = w::GetDlgItem(dlg, id);
+                if b.is_null() {
+                    continue;
+                }
+                let mut br: w::RECT = std::mem::zeroed();
+                w::GetWindowRect(b, &mut br);
+                w::MapWindowPoints(std::ptr::null_mut(), dlg, &mut br as *mut w::RECT as *mut w::POINT, 2);
+                w::SetWindowPos(b, std::ptr::null_mut(), br.left, br.top + delta, 0, 0,
+                                w::SWP_NOSIZE | w::SWP_NOZORDER);
+            }
+            let mut cr: w::RECT = std::mem::zeroed();
+            w::GetClientRect(dlg, &mut cr);
+            w::SetWindowPos(dlg, std::ptr::null_mut(), 0, 0, cr.right - cr.left, (cr.bottom - cr.top) + delta,
+                            w::SWP_NOMOVE | w::SWP_NOZORDER);
+        }
+        w::InvalidateRect(lbl, std::ptr::null(), 0);
     }
 }
 
 /// 历史版本预览恢复对话框：左侧时间列表，右侧实时预览，三个明确操作按钮。
 /// 返回 (动作码, 选中索引)：动作码 1=恢复为新便签, 2=覆盖当前便签, 0=取消
 fn history_dialog(parent: w::HWND, title: &str, times: &[&str], snaps: &[String]) -> (i32, usize) {
-    let mut st = ModalState { kind: DialogKind::History { snaps: snaps.to_vec() }, action: 0, text_result: String::new(), selected_idx: 0 };
+    let mut st = ModalState { kind: DialogKind::History { snaps: snaps.to_vec() }, action: 0, text_result: String::new(), selected_idx: 0, prompt: String::new() };
     unsafe {
         let inst = w::GetModuleHandleW(std::ptr::null());
         let t = w::w(title);
@@ -2726,7 +3103,7 @@ fn history_dialog(parent: w::HWND, title: &str, times: &[&str], snaps: &[String]
 }
 
 fn open_settings_dialog(parent: w::HWND) {
-    let mut st = ModalState { kind: DialogKind::Settings, action: 0, text_result: String::new(), selected_idx: 0 };
+    let mut st = ModalState { kind: DialogKind::Settings, action: 0, text_result: String::new(), selected_idx: 0, prompt: String::new() };
     unsafe {
         let inst = w::GetModuleHandleW(std::ptr::null());
         let t = w::w("偏好设置");
@@ -2741,43 +3118,55 @@ fn open_settings_dialog(parent: w::HWND) {
 }
 
 fn toggle_task_in_editor(line_idx: usize, was_checked: bool) {
-    // 基于编辑器当前真实文本（CRLF）操作第 line_idx 行，再写回 state 和编辑器
-    let cur_raw = if !ui().edit.is_null() && unsafe { w::IsWindow(ui().edit) } != 0 {
-        w::get_window_text(ui().edit)
-    } else {
-        crate::util::to_crlf(&app::with(|st| st.body.clone()))
-    };
-    let mut lines: Vec<String> = cur_raw.lines().map(|s| s.trim_end_matches('\r').to_string()).collect();
-    if let Some(line) = lines.get_mut(line_idx) {
-        let new_checked = !was_checked;
-        // 替换行内第一个 [ ] 或 [x] 标记
-        let mut replaced = false;
+    // 用 EM_REPLACESEL 只替换 `[ ]`/`[x]` 这三个字符，保住滚动位置、光标与撤销栈
+    let edit = ui().edit;
+    if edit.is_null() || unsafe { w::IsWindow(edit) } == 0 {
+        return;
+    }
+    unsafe {
+        let line_start = w::send_msg(edit, w::EM_LINEINDEX, line_idx, 0);
+        if line_start < 0 {
+            return;
+        }
+        let line_start = line_start as usize;
+        let line_len = w::send_msg(edit, w::EM_LINELENGTH, line_start, 0);
+        if line_len <= 0 {
+            return;
+        }
+        let mut buf = vec![0u16; (line_len as usize) + 2];
+        // EM_GETLINE: wParam=行号, lParam=缓冲区（首 2 字节需预置容量）
+        let cap = (line_len as u16).saturating_add(1);
+        buf[0] = cap;
+        let got = w::send_msg(edit, w::EM_GETLINE, line_idx, buf.as_mut_ptr() as isize);
+        let got = if got <= 0 { 0 } else { got as usize };
+        let line: String = String::from_utf16_lossy(&buf[..got.min(buf.len())]);
+        let rep = if was_checked { "[ ]" } else { "[x]" };
+        let mut pos: Option<usize> = None;
         for pat in ["[ ]", "[x]", "[X]"] {
-            if let Some(pos) = line.find(pat) {
-                let rep = if new_checked { "[x]" } else { "[ ]" };
-                line.replace_range(pos..pos + 3, rep);
-                replaced = true;
+            if let Some(p) = line.find(pat) {
+                pos = Some(p);
                 break;
             }
         }
-        if !replaced { return; }
-        let joined_crlf = lines.join("\r\n") + if cur_raw.ends_with("\r\n") || cur_raw.ends_with('\n') { "\r\n" } else { "" };
-        unsafe {
-            if !ui().edit.is_null() && w::IsWindow(ui().edit) != 0 {
-                w::set_window_text(ui().edit, &joined_crlf);
-                w::send_msg(ui().edit, w::EM_SETMODIFY, 1, 0);
-            }
-        }
-        app::with(|st| {
-            st.body = crate::util::normalize_newlines(&joined_crlf);
-            st.body_dirty = true;
-            // 立即写盘保持外部文件同步
-            st.commit_body();
-        });
-        ui().sync_title();
-        ui().rebuild_list(true);
-        ui().redraw_all();
+        let Some(p) = pos else { return };
+        let char_off = line[..p].chars().count() as isize;
+        let clear_from = line_start as isize + char_off;
+        let clear_to = clear_from + 3;
+        w::send_msg(edit, w::EM_SETSEL, clear_from as usize, clear_to);
+        let wrep = w::w(rep);
+        w::send_msg(edit, w::EM_REPLACESEL, 1, wrep.as_ptr() as isize);
+        w::send_msg(edit, w::EM_SETMODIFY, 1, 0);
+        // 把光标放回替换后的位置，避免跳走
+        let caret = clear_from + 3;
+        w::send_msg(edit, w::EM_SETSEL, caret as usize, caret);
+        w::send_msg(edit, w::EM_SCROLLCARET, 0, 0);
     }
+    read_editor_to_state();
+    app::with(|st| st.body_dirty = true);
+    fallible_commit_current();
+    ui().sync_title();
+    ui().rebuild_list(true);
+    unsafe { w::InvalidateRect(ui().preview, std::ptr::null(), 0); }
 }
 
 pub fn show_main(hwnd: w::HWND) {
@@ -2869,3 +3258,5 @@ fn pretranslate_main_shortcut(msg: &w::MSG) -> bool {
         }
     }
 }
+
+

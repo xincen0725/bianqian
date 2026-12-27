@@ -287,52 +287,136 @@ pub fn write_body(n: &Note, text: &str) -> std::io::Result<()> {
     atomic_write_bytes(&p, norm.as_bytes())
 }
 
-/// 软删除：把正文文件移入 data\trash\，保留可恢复
+/// 比较两个文件内容是否完全一致。
+/// 关键：两次读取都失败时绝不算「相同」——旧写法 `read(a).ok() == read(b).ok()` 在双方都读失败时
+/// 得到 `None == None == true`，会让调用方误判同源并删掉其中一份，造成数据丢失。
+fn same_content(a: &Path, b: &Path) -> bool {
+    match (std::fs::read(a), std::fs::read(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn unique_sibling(path: &Path, tag: &str) -> PathBuf {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = path.extension().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let mut bump = 0u32;
+    loop {
+        let name = if bump == 0 {
+            format!("{stem}.{tag}.{ext}")
+        } else {
+            format!("{stem}.{tag}{bump}.{ext}")
+        };
+        let cand = path.with_file_name(name);
+        if !cand.exists() {
+            return cand;
+        }
+        bump += 1;
+        if bump > 10_000 {
+            return path.with_file_name(format!("{stem}.{tag}.{}.{ext}", util::now_ms()));
+        }
+    }
+}
+
+/// 软删除：把正文文件移入 data\trash\，保留可恢复。
+/// 任何失败都向上返回错误，调用方必须据此拒绝把便签标记为「已删除」，否则会出现索引与文件状态分裂。
 pub fn move_note_to_trash(n: &Note) -> std::io::Result<()> {
     ensure_dirs()?;
     if !is_safe_filename(&n.file) {
-        return Ok(());
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "非法文件名"));
     }
     let cur = resolve_note_path(n);
     if !cur.exists() {
-        return Ok(());
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "正文文件不存在"));
     }
     let dst = trash_dir().join(&n.file);
     if cur == dst {
         return Ok(());
     }
     if dst.exists() {
-        let _ = std::fs::remove_file(&dst);
+        // 回收站已有同名文件：内容相同则视为同一份，直接结束；不同则给旧的改名留档，绝不删除
+        if same_content(&cur, &dst) {
+            std::fs::remove_file(&cur)?;
+            return Ok(());
+        }
+        let keep = unique_sibling(&dst, "older");
+        std::fs::rename(&dst, &keep)?;
     }
     std::fs::rename(&cur, &dst)
 }
 
-/// 从回收站恢复：把正文文件移回 data\notes\
-pub fn restore_note_from_trash(n: &Note) -> std::io::Result<()> {
-    ensure_dirs()?;
+#[derive(Debug, PartialEq)]
+pub enum RestoreOutcome {
+    /// 已把回收站正文移回 notes\
+    Moved,
+    /// notes\ 里已有完全相同的文件，回收站副本已清理
+    AlreadySame,
+    /// 回收站正文丢失，已用最近历史快照重建
+    RebuiltFromHistory,
+}
+
+/// 从回收站恢复：把正文文件移回 data\notes\。
+/// 返回细粒度结果，绝不「什么都没做却报成功」。
+pub fn restore_note_from_trash(n: &Note) -> Result<RestoreOutcome, String> {
+    ensure_dirs().map_err(|e| format!("数据目录不可用: {e}"))?;
     if !is_safe_filename(&n.file) {
-        return Ok(());
+        return Err("非法文件名".into());
     }
     let src = trash_dir().join(&n.file);
     let dst = notes_dir().join(&n.file);
     if dst.exists() {
-        return Ok(());
+        if !src.exists() {
+            return Err("回收站正文已丢失，但 notes\\ 里已有同名文件；请先确认哪一份是你要的".into());
+        }
+        if same_content(&src, &dst) {
+            let _ = std::fs::remove_file(&src);
+            return Ok(RestoreOutcome::AlreadySame);
+        }
+        return Err(format!(
+            "notes\\ 已存在同名文件「{}」且内容不同，未做任何覆盖；请先手动处理该文件再恢复",
+            n.file
+        ));
     }
     if src.exists() {
-        std::fs::rename(src, dst)
-    } else {
-        // 回收站文件丢失时用最后已知历史或空正文重建占位，避免索引悬挂
-        write_body(n, "")
+        return std::fs::rename(&src, &dst).map(|_| RestoreOutcome::Moved).map_err(|e| format!("移动回 notes\\ 失败: {e}"));
     }
+    // 回收站正文丢失：尝试用最近一条历史快照重建（绝不写空文件）
+    if let Some((p, _)) = list_history_entries(n).first().cloned() {
+        let body = read_history_entry(&p);
+        if !body.is_empty() {
+            let mut tmp = n.clone();
+            tmp.deleted = false;
+            atomic_write_bytes(&dst, body.as_bytes()).map_err(|e| format!("用历史快照重建失败: {e}"))?;
+            return Ok(RestoreOutcome::RebuiltFromHistory);
+        }
+    }
+    Err("回收站正文与历史快照都已丢失，无法恢复".into())
 }
 
-/// 永久彻底删除（含正文与历史目录）
-pub fn purge_note(n: &Note) {
+/// 永久彻底删除。
+/// 只删除回收站副本与历史目录；notes\ 里的同名文件只有在「与回收站副本内容一致」时才删，
+/// 避免把内容不同的另一个文件（或从未成功进过回收站的原文件）一并永久删除。
+/// 返回 true 表示索引条目可以安全移除。
+pub fn purge_note(n: &Note) -> bool {
     if !is_safe_filename(&n.file) {
-        return;
+        return false;
     }
-    let _ = std::fs::remove_file(trash_dir().join(&n.file));
-    let _ = std::fs::remove_file(notes_dir().join(&n.file));
+    let trash_copy = trash_dir().join(&n.file);
+    let notes_copy = notes_dir().join(&n.file);
+    let had_trash = trash_copy.exists();
+    if had_trash {
+        // 先判内容再删，顺序不能颠倒（删了就没法比较了）
+        let same = notes_copy.exists() && same_content(&trash_copy, &notes_copy);
+        let _ = std::fs::remove_file(&trash_copy);
+        if same {
+            // 同一份正文的残留副本，可以一起清掉
+            let _ = std::fs::remove_file(&notes_copy);
+        }
+        // 内容不同则保留 notes\ 那份：它不是这条回收站条目，删掉就是删别人的数据
+    } else if notes_copy.exists() {
+        // 正文只在 notes\ 里：这是「删除未成功」的残留，保留文件不删，交由调用方提示
+        return false;
+    }
     let stem = Path::new(&n.file)
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -340,6 +424,7 @@ pub fn purge_note(n: &Note) {
     if is_safe_filename(&stem) && !stem.is_empty() {
         let _ = std::fs::remove_dir_all(history_dir().join(&stem));
     }
+    true
 }
 
 pub fn file_exists(file: &str) -> bool {
@@ -594,15 +679,27 @@ pub fn purge_expired_trash(idx: &mut Index) -> usize {
         .filter(|n| n.deleted && n.deleted_at > 0 && n.deleted_at < cutoff)
         .cloned()
         .collect();
+    let mut kept_back = 0usize;
     for n in &expired {
-        purge_note(n);
+        if !purge_note(n) {
+            kept_back += 1;
+        }
     }
-    idx.notes.retain(|n| !(n.deleted && n.deleted_at > 0 && n.deleted_at < cutoff));
+    if kept_back > 0 {
+        append_log(&LogLine {
+            at: util::now_ms(),
+            kind: "warn".into(),
+            msg: format!("{kept_back} 条过期回收站便签的正文仍留在 notes\\（未能确认回收站副本），已保留占位条目不删索引"),
+        });
+    }
+    idx.notes
+        .retain(|n| !(n.deleted && n.deleted_at > 0 && n.deleted_at < cutoff) || notes_dir().join(&n.file).exists());
     before - idx.notes.len()
 }
 
-pub fn export_to(out: &Path) -> Result<(), String> {
-    let idx = load_index();
+/// 导出全部便签为 JSON 备份：优先使用内存里的 State（含尚未写盘的正文与元数据），
+/// 并额外带上回收站条目与偏好设置，换机恢复更完整。
+pub fn export_to(out: &Path, idx: &Index, mem_body: Option<(&str, &str)>, prefs: Option<&Prefs>) -> Result<(), String> {
     #[derive(serde::Serialize)]
     struct BackupNote {
         title: String,
@@ -610,6 +707,8 @@ pub fn export_to(out: &Path) -> Result<(), String> {
         tags: Vec<String>,
         color: i32,
         pinned: bool,
+        deleted: bool,
+        deleted_at: i64,
         body: String,
         created: i64,
         updated: i64,
@@ -618,38 +717,53 @@ pub fn export_to(out: &Path) -> Result<(), String> {
     struct Backup {
         version: u32,
         exported: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        prefs: Option<Prefs>,
         notes: Vec<BackupNote>,
     }
     let notes = idx
         .notes
         .iter()
-        .filter(|n| !n.deleted)
-        .map(|n| BackupNote {
-            title: n.title.clone(),
-            kind: n.kind.clone(),
-            tags: n.tags.clone(),
-            color: n.color,
-            pinned: n.pinned,
-            body: read_body(n),
-            created: n.created,
-            updated: n.updated,
+        .map(|n| {
+            let body = match mem_body {
+                Some((f, b)) if f == n.file => b.to_string(),
+                _ => {
+                    if n.deleted {
+                        let p = trash_dir().join(&n.file);
+                        std::fs::read(&p)
+                            .map(|b| util::normalize_newlines(&decode_text_bytes(&b)))
+                            .unwrap_or_default()
+                    } else {
+                        read_body(n)
+                    }
+                }
+            };
+            BackupNote {
+                title: n.title.clone(),
+                kind: n.kind.clone(),
+                tags: n.tags.clone(),
+                color: n.color,
+                pinned: n.pinned,
+                deleted: n.deleted,
+                deleted_at: n.deleted_at,
+                body,
+                created: n.created,
+                updated: n.updated,
+            }
         })
         .collect();
     let b = Backup {
-        version: 2,
+        version: 3,
         exported: util::now_ms(),
+        prefs: prefs.cloned(),
         notes,
     };
     let data = serde_json::to_vec_pretty(&b).map_err(|e| e.to_string())?;
     atomic_write_bytes(out, &data).map_err(|e| e.to_string())
 }
 
-pub fn export_single_note(n: &Note, out: &Path) -> Result<(), String> {
-    let body = read_body(n);
-    atomic_write_bytes(out, body.as_bytes()).map_err(|e| e.to_string())
-}
-
-/// 导入备份：校验 kind 白名单（拒绝路径穿越），返回成功导入的 Note 列表供内存同步
+/// 导入备份：先全量校验、再统一落盘，任一写入失败就回滚已写入的文件，绝不留孤儿正文。
+/// 标签统一以正文为准：备份里存在但正文没有的标签会被写回正文，避免用户一编辑就被重算清空。
 pub fn import_notes_from(path: &Path) -> Result<Vec<Note>, String> {
     #[derive(serde::Deserialize)]
     struct BackupNote {
@@ -663,6 +777,10 @@ pub fn import_notes_from(path: &Path) -> Result<Vec<Note>, String> {
         color: i32,
         #[serde(default)]
         pinned: bool,
+        #[serde(default)]
+        deleted: bool,
+        #[serde(default)]
+        deleted_at: i64,
         #[serde(default)]
         body: String,
         #[serde(default)]
@@ -683,22 +801,67 @@ pub fn import_notes_from(path: &Path) -> Result<Vec<Note>, String> {
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let b: Backup = serde_json::from_slice(&bytes).map_err(|e| format!("备份文件格式无效: {e}"))?;
-    let mut added: Vec<Note> = Vec::new();
-    ensure_dirs().map_err(|e| e.to_string())?;
-    for n in b.notes {
+
+    // 第一遍：全量校验（任何一条非法都直接失败，此时磁盘上还没有任何改动）
+    for (i, n) in b.notes.iter().enumerate() {
         if n.kind != "md" && n.kind != "txt" {
-            return Err(format!("备份包含不支持的格式类型: {:?}", n.kind));
+            return Err(format!("备份第 {} 条包含不支持的格式类型: {:?}", i + 1, n.kind));
         }
+    }
+    ensure_dirs().map_err(|e| e.to_string())?;
+
+    // 第二遍：按顺序落盘，并记录已写入的路径用于失败回滚
+    let mut added: Vec<Note> = Vec::new();
+    let mut written: Vec<PathBuf> = Vec::new();
+    let rollback = |written: &[PathBuf]| {
+        for p in written {
+            let _ = std::fs::remove_file(p);
+        }
+    };
+    for n in &b.notes {
         let body_norm = util::normalize_newlines(&n.body);
         let title = if n.title.trim().is_empty() {
             util::derive_title(&body_norm)
         } else {
             n.title.trim().chars().take(120).collect::<String>()
         };
-        let mut note = create_note(&title, &n.kind, &body_norm).map_err(|e| e.to_string())?;
+        let extra_tags: Vec<String> = if n.kind == "md" {
+            note_tags_from_backup_or_body(&n.tags, &body_norm)
+        } else {
+            Vec::new()
+        };
+        // 备份标签统一写回正文，正文成为唯一数据源
+        let body_final = if n.kind == "md" && !extra_tags.is_empty() {
+            let in_body = util::parse_tags_from_body(&body_norm);
+            let missing: Vec<&String> = extra_tags.iter().filter(|t| !in_body.contains(t)).collect();
+            if missing.is_empty() {
+                body_norm.clone()
+            } else {
+                let tags_line = missing.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join(" ");
+                if body_norm.is_empty() {
+                    tags_line
+                } else if body_norm.ends_with('\n') {
+                    format!("{body_norm}{tags_line}\n")
+                } else {
+                    format!("{body_norm}\n\n{tags_line}\n")
+                }
+            }
+        } else {
+            body_norm.clone()
+        };
+        let note = match create_note(&title, &n.kind, &body_final) {
+            Ok(v) => v,
+            Err(e) => {
+                rollback(&written);
+                return Err(format!("写入第 {} 条失败，已回滚本次导入: {e}", written.len() + 1));
+            }
+        };
+        let np = note_path(&note);
+        written.push(np.clone());
+        let mut note = note;
         note.title = title;
         note.tags = if note.kind == "md" {
-            let mut t = note_tags_from_backup_or_body(&n.tags, &body_norm);
+            let mut t = util::parse_tags_from_body(&body_final);
             t.truncate(64);
             t
         } else {
@@ -710,6 +873,14 @@ pub fn import_notes_from(path: &Path) -> Result<Vec<Note>, String> {
             note.created = n.created;
         }
         note.updated = if n.updated > 0 { n.updated } else { note.updated };
+        if n.deleted && note_path(&note).exists() {
+            note.deleted = true;
+            note.deleted_at = if n.deleted_at > 0 { n.deleted_at } else { util::now_ms() };
+            if let Err(e) = std::fs::rename(&np, trash_dir().join(&note.file)) {
+                rollback(&written);
+                return Err(format!("回收站条目写入失败，已回滚本次导入: {e}"));
+            }
+        }
         added.push(note);
     }
     Ok(added)
@@ -735,6 +906,11 @@ fn note_tags_from_backup_or_body(backup_tags: &[String], body: &str) -> Vec<Stri
     out
 }
 
+pub fn export_single_note(n: &Note, out: &Path) -> Result<(), String> {
+    let body = read_body(n);
+    atomic_write_bytes(out, body.as_bytes()).map_err(|e| e.to_string())
+}
+
 pub fn health() -> Vec<String> {
     let mut v = Vec::new();
     if ensure_dirs().is_err() {
@@ -753,4 +929,17 @@ pub fn health() -> Vec<String> {
         }
     }
     v
+}
+
+/// 跨目录便携副本互不干扰：互斥锁名带上 exe 所在目录的规范化路径哈希
+pub fn instance_key() -> String {
+    let dir = exe_dir();
+    let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let s = canon.to_string_lossy().to_lowercase();
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("bianqian_single_instance_v2_{h:016x}")
 }
