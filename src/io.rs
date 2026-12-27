@@ -124,12 +124,29 @@ fn sanitize_note(n: &mut Note) {
     }
 }
 
-/// 校验文件名只是单层纯文件名（防止 index.json 里的 file 字段含 .. 路径穿越）
+/// 校验文件名只是单层纯文件名（防止 index.json 里的 file 字段含 .. 路径穿越）。
+/// 同时拒绝：尾随点/空格（Windows 资源管理器与普通 API 处理这类名字很别扭）、
+/// Windows 设备保留名（CON/NUL/COM1 等，创建会失败或指向设备）、
+/// 以及超过 MAX_PATH 余量的超长名字（未加 longPathAware 清单时容易突破 260 上限）。
 pub fn is_safe_filename(file: &str) -> bool {
-    if file.is_empty() || file.len() > 240 {
+    if file.is_empty() || file.len() > 200 {
         return false;
     }
     if file.contains('/') || file.contains('\\') || file.contains('\0') {
+        return false;
+    }
+    // 尾随点或空格：Windows 会自动裁掉它们，导致「索引里的名字」与「磁盘实际名字」不一致
+    if file.ends_with('.') || file.ends_with(' ') || file.starts_with(' ') {
+        return false;
+    }
+    // Windows 设备保留名（不区分大小写，带任意扩展名也算）
+    let stem = file.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0')
+    {
         return false;
     }
     let p = Path::new(file);

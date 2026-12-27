@@ -32,6 +32,10 @@
 - 支持从资源管理器拖入 .md / .txt 文件导入为便签（WM_DROPFILES；其它类型忽略并提示）；导入前先过保存门禁
 - 内嵌多尺寸应用图标与版本信息资源（assets/app.ico + app.rc，build.rs 用 windres 编译链接），任务栏/Alt+Tab/托盘不再用系统默认图标
 
+### 剩余 P1 修补
+- 回收站视图点击其它条目时右侧信息跟着变（新增 open_trash_preview；原实现走 open_note 对已删除便签直接返回，右侧一直停在第一条）
+- is_safe_filename 加固：拒绝尾随点/空格、Windows 设备保留名（CON/NUL/COM1 等）、超长名字（>200 字节）；已在启动载入时实测过滤掉全部危险条目
+
 ### 全局热键可自定义
 - 新增 prefs.hotkey_quick / prefs.hotkey_show（默认 Ctrl+Alt+N / Ctrl+Alt+B），可写任意 Ctrl+Alt+字母、Ctrl+Shift+F2 这类组合；留空表示不注册
 - 新增 controls::parse_hotkey / ormat_hotkey：可读文本 ↔ (修饰键, 虚拟键) 双向转换，非法写法记入启动日志并提示

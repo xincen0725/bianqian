@@ -356,8 +356,15 @@ fn open_note_for_ui(file: &str, focus_edit_after: bool) {
 fn open_list_index(idx: i32, focus_edit_after: bool) {
     let file = app::with(|st| st.visible().get(idx as usize).map(|n| n.file.clone()));
     let Some(f) = file else { return; };
-    let same = app::peek(|st| st.open_file.as_deref() == Some(f.as_str())) && !app::peek(|st| st.trash_view);
     LIST_SEL.with(|s| s.set(idx));
+    // 回收站视图：点击条目时右侧应跟着换成该条目的信息（原实现走 open_note 对已删除便签直接返回，
+    // 导致点第 2 条右侧仍显示第 1 条）。
+    if app::peek(|st| st.trash_view) {
+        open_trash_preview(&f);
+        unsafe { w::InvalidateRect(ui().list, std::ptr::null(), 0); }
+        return;
+    }
+    let same = app::peek(|st| st.open_file.as_deref() == Some(f.as_str())) && !app::peek(|st| st.trash_view);
     if !same {
         if !switch_open_note(&f, focus_edit_after) {
             unsafe { w::InvalidateRect(ui().list, std::ptr::null(), 0); }
@@ -367,6 +374,31 @@ fn open_list_index(idx: i32, focus_edit_after: bool) {
         unsafe { w::SetFocus(ui().edit); }
     }
     unsafe { w::InvalidateRect(ui().list, std::ptr::null(), 0); }
+}
+
+/// 回收站视图下把某个已删除条目的摘要信息显示到右侧编辑区
+fn open_trash_preview(file: &str) {
+    let (title, size) = app::peek(|st| {
+        match st.note_by_file(file) {
+            Some(n) => (n.title.clone(), crate::io::read_body(n).len()),
+            None => (String::new(), 0),
+        }
+    });
+    if title.is_empty() {
+        return;
+    }
+    app::with(|st| {
+        st.open_file = Some(file.to_string());
+        st.preview_mode = 0;
+        st.body_dirty = false;
+        st.body = format!(
+            "回收站便签：{title}\n\n正文大小 {size} 字节。如需查看全文，可点击下方「恢复选中」后再查看。"
+        );
+    });
+    fill_editor_from_state();
+    ui().layout();
+    ui().sync_title();
+    ui().redraw_all();
 }
 
 // ---------------------------------------------------------------
