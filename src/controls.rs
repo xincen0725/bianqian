@@ -8,6 +8,11 @@ pub const ID_EDIT: usize = 102;
 pub const ID_SEARCH: usize = 104;
 pub const ID_PREVIEW_PANEL: usize = 1205;
 pub const ID_DOCBAR: usize = 106;
+/// 文内查找条：输入框与两个跳转按钮
+pub const ID_FIND_EDIT: usize = 107;
+pub const ID_FIND_PREV: usize = 108;
+pub const ID_FIND_NEXT: usize = 109;
+pub const ID_FIND_CLOSE: usize = 110;
 
 pub const WM_SHOW_EXISTING: u32 = w::WM_APP + 50;
 

@@ -12,12 +12,19 @@ pub struct MainUi {
     pub docbar: w::HWND,
     pub edit: w::HWND,
     pub preview: w::HWND,
+    /// 文内查找条（默认隐藏，Ctrl+F 唤起）
+    pub find_edit: w::HWND,
+    pub find_prev: w::HWND,
+    pub find_next: w::HWND,
+    pub find_close: w::HWND,
 }
 
 pub const TOOLBAR_H: i32 = 44;
 pub const SEARCH_H: i32 = 30;
 pub const STATUS_H: i32 = 26;
 pub const TAG_HEADER_H: i32 = 30;
+/// 文内查找条高度（贴在文档标题栏右侧，展开时把文档栏撑高）
+pub const FIND_H: i32 = 26;
 
 /// 按主窗口当前 DPI 缩放逻辑像素（96 DPI 时 1:1）
 // dpi_scale 使用 current_dpi() 统一定义见上方
@@ -25,6 +32,7 @@ pub const TAG_HEADER_H: i32 = 30;
 pub fn toolbar_h() -> i32 { dpi_scale(TOOLBAR_H) }
 pub fn status_h() -> i32 { dpi_scale(STATUS_H) }
 pub fn tag_header_h() -> i32 { dpi_scale(TAG_HEADER_H) }
+pub fn find_h() -> i32 { dpi_scale(FIND_H) }
 
 static mut MAIN_UI_HWND: w::HWND = std::ptr::null_mut();
 static mut UI_BOX: Option<Box<MainUi>> = None;
@@ -96,6 +104,10 @@ impl MainUi {
                 docbar: std::ptr::null_mut(),
                 edit: std::ptr::null_mut(),
                 preview: std::ptr::null_mut(),
+                find_edit: std::ptr::null_mut(),
+                find_prev: std::ptr::null_mut(),
+                find_next: std::ptr::null_mut(),
+                find_close: std::ptr::null_mut(),
             }));
             MAIN_UI_HWND = hwnd;
         }
@@ -169,7 +181,53 @@ impl MainUi {
                 w::WS_CHILD | w::WS_CLIPSIBLINGS,
                 0, 0, 10, 10, hwnd, C::ID_PREVIEW_PANEL as *mut std::ffi::c_void, hinst, std::ptr::null_mut(),
             );
+
+            // 文内查找条：默认隐藏，Ctrl+F 唤起。放在文档标题栏右侧，不额外占正文高度。
+            self.find_edit = w::CreateWindowExW(
+                w::WS_EX_CLIENTEDGE, w::w("EDIT").as_ptr(), std::ptr::null(),
+                w::WS_CHILD | w::WS_TABSTOP | w::ES_LEFT | w::ES_AUTOHSCROLL,
+                0, 0, 10, 10, hwnd, C::ID_FIND_EDIT as *mut std::ffi::c_void, hinst, std::ptr::null_mut(),
+            );
+            if self.find_edit.is_null() {
+                // 创建失败不阻塞启动，但要让上层知道查找条不可用
+                w::set_window_text(hwnd, "便签【警告】文内查找控件创建失败");
+            } else {
+                w::send_msg(self.find_edit, w::WM_SETFONT, C::font_ui() as usize, 1);
+                // cue banner 的字符串必须活到调用期间：先绑定到局部变量，不能依赖临时值
+                let cue = w::w("查找正文… Enter 下一个");
+                w::send_msg(self.find_edit, w::EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
+                w::send_msg(self.find_edit, w::EM_SETMARGINS, w::EC_LEFTMARGIN | w::EC_RIGHTMARGIN, (8 & 0xFFFF) | ((8 & 0xFFFF) << 16));
+            }
+
+            let mk_btn = |id: usize, label: &str| -> w::HWND {
+                let b = w::CreateWindowExW(
+                    0, w::w("BUTTON").as_ptr(), w::w(label).as_ptr(),
+                    w::WS_CHILD | w::WS_TABSTOP | w::BS_PUSHBUTTON,
+                    0, 0, 10, 10, hwnd, id as *mut std::ffi::c_void, hinst, std::ptr::null_mut(),
+                );
+                w::send_msg(b, w::WM_SETFONT, C::font_ui() as usize, 1);
+                b
+            };
+            self.find_prev = mk_btn(C::ID_FIND_PREV, "上一个");
+            self.find_next = mk_btn(C::ID_FIND_NEXT, "下一个");
+            self.find_close = mk_btn(C::ID_FIND_CLOSE, "×");
+
+            // 启动日志记录查找条四件套的创建结果，便于排查「控件不存在」这类问题
+            crate::io::append_log(&crate::storage_models::LogLine {
+                at: crate::util::now_ms(),
+                kind: "findbar".into(),
+                msg: format!(
+                    "find_edit={:?} prev={:?} next={:?} close={:?} last_err={}",
+                    self.find_edit, self.find_prev, self.find_next, self.find_close,
+                    w::GetLastError()
+                ),
+            });
         }
+    }
+
+    /// 文内查找条是否展开（由 wndproc 用同一份状态判定，保证绘制与布局一致）
+    fn find_bar_width(&self) -> i32 {
+        dpi_scale(300)
     }
 
     pub fn layout(&self) {
@@ -207,6 +265,32 @@ impl MainUi {
             // 这里必须用缩放后的 toolbar_h，裸用 TOOLBAR_H 在高 DPI 下会把 docbar 叠进工具栏
             w::MoveWindow(self.docbar, ed_x, toolbar_h, ed_total_w, doc_h, 1);
             w::ShowWindow(self.docbar, w::SW_SHOW);
+
+            // 文内查找条：贴在文档栏右侧，展开时显示，不占用正文高度
+            let find_open = crate::wndproc::find_bar_visible();
+            if find_open {
+                let fh = find_h().min(doc_h - dpi_scale(4)).max(dpi_scale(18));
+                let btn_w = dpi_scale(56);
+                let close_w = dpi_scale(26);
+                let edit_w = self.find_bar_width().max(dpi_scale(120));
+                let total = edit_w + btn_w + btn_w + close_w + dpi_scale(4) * 3;
+                let mut fx = (rc.right - dpi_scale(8) - total).max(ed_x + dpi_scale(120));
+                let fy = toolbar_h + (doc_h - fh) / 2;
+                w::MoveWindow(self.find_edit, fx, fy, edit_w, fh, 1);
+                fx += edit_w + dpi_scale(4);
+                w::MoveWindow(self.find_prev, fx, fy, btn_w, fh, 1);
+                fx += btn_w + dpi_scale(4);
+                w::MoveWindow(self.find_next, fx, fy, btn_w, fh, 1);
+                fx += btn_w + dpi_scale(4);
+                w::MoveWindow(self.find_close, fx, fy, close_w, fh, 1);
+                for h in [self.find_edit, self.find_prev, self.find_next, self.find_close] {
+                    w::ShowWindow(h, w::SW_SHOW);
+                }
+            } else {
+                for h in [self.find_edit, self.find_prev, self.find_next, self.find_close] {
+                    w::ShowWindow(h, w::SW_HIDE);
+                }
+            }
 
             let content_top = toolbar_h + doc_h;
             let ed_h = (rc.h() - content_top - status_h).max(60);

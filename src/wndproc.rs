@@ -393,6 +393,13 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
     unsafe {
     match msg {
         w::WM_COMMAND => return on_command(hwnd, wp, lp),
+        w::WM_KEYDOWN if find_bar_visible() => {
+            // 查找条开着时，无论焦点在主窗口哪个子控件，Esc/Enter/F3 都按查找语义处理
+            if find_bar_handle_key(wp) {
+                return 0;
+            }
+            return w::DefWindowProcW(hwnd, msg, wp, lp);
+        }
         w::WM_SIZE => {
             ui().layout();
             w::InvalidateRect(ui().preview, std::ptr::null(), 0);
@@ -714,7 +721,145 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
 }
 
 thread_local! {
+    /// 文内查找条是否展开
+    static FIND_OPEN: Cell<bool> = const { Cell::new(false) };
+    /// 上一次查找用的关键词。关键词变化（用户重新输入）时下一次查找必须从正文开头算起，
+    /// 否则会从当前光标往后找，首次查找就落到中间某一处，看起来像漏掉了第一处。
+    static FIND_LAST_NEEDLE: RefCell<String> = const { RefCell::new(String::new()) };
+    /// 分栏比例（1 次会话内有效，另由 prefs.split_ratio 持久化）
     static SPLIT_RATIO: std::cell::Cell<f32> = const { std::cell::Cell::new(0.5) };
+}
+
+/// 文内查找条是否展开（gui::layout 与绘制共用同一状态）
+pub fn find_bar_visible() -> bool {
+    FIND_OPEN.with(|f| f.get())
+}
+
+fn find_set_open(hwnd: w::HWND, open: bool) {
+    FIND_OPEN.with(|f| f.set(open));
+    ui().layout();
+    unsafe { w::InvalidateRect(hwnd, std::ptr::null(), 0); }
+    if open {
+        unsafe {
+            w::SetFocus(ui().find_edit);
+            w::send_msg(ui().find_edit, w::EM_SETSEL, 0, -1isize);
+        }
+    } else {
+        unsafe {
+            w::SetFocus(ui().edit);
+            // 关闭时把光标收回到当前插入点，不保留查找高亮
+            let sel = w::SendMessageW(ui().edit, w::EM_GETSEL, 0, 0);
+            let start = (sel & 0xFFFF) as usize;
+            w::send_msg(ui().edit, w::EM_SETSEL, start, start as isize);
+        }
+    }
+}
+
+/// 在当前正文里从 `from_char` 开始查找 `needle`，返回 (起, 止) 字符偏移。
+/// 不区分大小写；纯 ASCII 大小写折叠，中文按原样匹配。
+fn find_in_text(text: &str, needle: &str, from_char: usize, backward: bool) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return None;
+    }
+    let hay: Vec<char> = text.chars().collect();
+    let nd: Vec<char> = needle.chars().collect();
+    let n = hay.len();
+    let m = nd.len();
+    if m == 0 || n < m {
+        return None;
+    }
+    let lower = |c: char| -> char {
+        if c.is_ascii() { c.to_ascii_lowercase() } else { c }
+    };
+    let matches_at = |i: usize| -> bool {
+        (0..m).all(|k| lower(hay[i + k]) == lower(nd[k]))
+    };
+    if backward {
+        // 从 from_char 之前往回找
+        let end = from_char.min(n.saturating_sub(m));
+        let mut i = end as isize;
+        while i >= 0 {
+            let idx = i as usize;
+            if idx + m <= n && matches_at(idx) {
+                return Some((idx, idx + m));
+            }
+            i -= 1;
+        }
+        // 回绕到末尾
+        let mut j = n.saturating_sub(m) as isize;
+        while j > end as isize {
+            let idx = j as usize;
+            if idx + m <= n && matches_at(idx) {
+                return Some((idx, idx + m));
+            }
+            j -= 1;
+        }
+        None
+    } else {
+        let mut i = from_char.min(n);
+        while i + m <= n {
+            if matches_at(i) {
+                return Some((i, i + m));
+            }
+            i += 1;
+        }
+        // 回绕到开头
+        let mut k = 0usize;
+        while k + m <= n && k < from_char.min(n) {
+            if matches_at(k) {
+                return Some((k, k + m));
+            }
+            k += 1;
+        }
+        None
+    }
+}
+
+fn find_step(backward: bool) {
+    unsafe {
+        let ed = ui().edit;
+        if ed.is_null() || w::IsWindow(ed) == 0 {
+            return;
+        }
+        let needle = w::get_window_text(ui().find_edit);
+        if needle.is_empty() {
+            ui().set_status("请先在查找框输入要查找的文字");
+            return;
+        }
+        let text = w::get_window_text(ed);
+        // 关键词变了就从正文开头重找，保证「第一次查找」一定命中第一处
+        let changed = FIND_LAST_NEEDLE.with(|n| *n.borrow() != needle);
+        FIND_LAST_NEEDLE.with(|n| *n.borrow_mut() = needle.clone());
+        let from = if changed {
+            0
+        } else {
+            let sel = w::SendMessageW(ed, w::EM_GETSEL, 0, 0);
+            let start = (sel & 0xFFFF) as usize;
+            let end = ((sel >> 16) & 0xFFFF) as usize;
+            // 向后找从选区末尾起算（避免原地重复命中），向前找从选区起点往回
+            if backward { start } else { end.max(start) }
+        };
+        match find_in_text(&text, &needle, from, backward) {
+            Some((s, e)) => {
+                w::send_msg(ed, w::EM_SETSEL, s as usize, e as isize);
+                w::send_msg(ed, w::EM_SCROLLCARET, 0, 0);
+                w::SetFocus(ed);
+                ui().set_status(&format!("已定位到第 {} 个字符处", s + 1));
+            }
+            None => {
+                ui().set_status(&format!("未找到「{needle}」"));
+            }
+        }
+    }
+}
+
+fn open_find_bar(hwnd: w::HWND) {
+    if app::peek(|st| st.trash_view) {
+        ui().set_status("回收站视图下没有可查找的正文");
+        return;
+    }
+    find_set_open(hwnd, true);
+    unsafe { w::InvalidateRect(hwnd, std::ptr::null(), 0); }
 }
 
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -977,6 +1122,10 @@ fn edit_subclass_raw_impl(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM)
                 return (w::DefWindowProcW(hwnd, msg, wp, lp) as usize | w::DLGC_WANTALLKEYS as usize) as isize;
             }
             w::WM_KEYDOWN => {
+                // 查找条开着时优先按查找语义处理（Esc 收起 / Enter 跳转 / F3 跳转）
+                if find_bar_handle_key(wp) {
+                    return 0;
+                }
                 let ctrl = (w::GetKeyState(w::VK_CONTROL as i32) & 0x8000u16 as i16) != 0;
                 match wp as u32 {
                     w::VK_TAB if !ctrl => {
@@ -1115,6 +1264,73 @@ pub fn subclass_controls() {
         C::OLD_EDIT_PROC = std::mem::transmute::<isize, w::WNDPROC>(old_e);
         let old_s = w::SetWindowLongPtrW(u.search, w::GWL_WNDPROC, search_subclass_raw as *const () as isize);
         C::OLD_SEARCH_PROC = std::mem::transmute::<isize, w::WNDPROC>(old_s);
+        if !u.find_edit.is_null() && w::IsWindow(u.find_edit) != 0 {
+            let old_f = w::SetWindowLongPtrW(u.find_edit, w::GWL_WNDPROC, find_edit_subclass_raw as *const () as isize);
+            FIND_OLD_PROC.with(|p| p.set(old_f));
+        }
+    }
+}
+
+thread_local! {
+    static FIND_OLD_PROC: Cell<isize> = const { Cell::new(0) };
+}
+
+unsafe extern "system" fn find_edit_subclass_raw(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w::LRESULT {
+    unsafe { find_edit_subclass_impl(hwnd, msg, wp, lp) }
+}
+
+fn find_edit_subclass_impl(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w::LRESULT {
+    unsafe {
+        if msg == w::WM_KEYDOWN {
+            let shift = (w::GetKeyState(w::VK_SHIFT as i32) & 0x8000u16 as i16) != 0;
+            match wp as u32 {
+                w::VK_RETURN => {
+                    find_step(shift);
+                    return 0;
+                }
+                w::VK_ESCAPE => {
+                    find_set_open(ui().hwnd, false);
+                    return 0;
+                }
+                w::VK_F3 => {
+                    find_step(shift);
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+        let old = FIND_OLD_PROC.with(|p| p.get());
+        if old != 0 {
+            w::CallWindowProcW(old, hwnd, msg, wp, lp)
+        } else {
+            w::DefWindowProcW(hwnd, msg, wp, lp)
+        }
+    }
+}
+
+/// 查找条的 Esc / Enter / F3 兜底：即使焦点不在查找框（例如用户点了按钮或编辑器），
+/// 只要查找条开着，主窗口收到这些键也要按查找语义处理，避免"按 Esc 收不起来"。
+fn find_bar_handle_key(wp: w::WPARAM) -> bool {
+    if !find_bar_visible() {
+        return false;
+    }
+    unsafe {
+        let shift = (w::GetKeyState(w::VK_SHIFT as i32) & 0x8000u16 as i16) != 0;
+        match wp as u32 {
+            w::VK_ESCAPE => {
+                find_set_open(ui().hwnd, false);
+                true
+            }
+            w::VK_RETURN => {
+                find_step(shift);
+                true
+            }
+            w::VK_F3 => {
+                find_step(shift);
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1739,6 +1955,26 @@ fn on_command(hwnd: w::HWND, wp: w::WPARAM, lp: w::LPARAM) -> w::LRESULT {
             fallible_commit_current();
         }
     }
+    // 文内查找条：输入变化自动跳到第一处；按钮逐处跳转 / 关闭
+    if id == C::ID_FIND_EDIT {
+        if code == 0x0300 {
+            find_step(false);
+            unsafe { w::InvalidateRect(hwnd, std::ptr::null(), 0); }
+        }
+        return 0;
+    }
+    if id == C::ID_FIND_PREV && code == 0 {
+        find_step(true);
+        return 0;
+    }
+    if id == C::ID_FIND_NEXT && code == 0 {
+        find_step(false);
+        return 0;
+    }
+    if id == C::ID_FIND_CLOSE && code == 0 {
+        find_set_open(hwnd, false);
+        return 0;
+    }
     if code == 0 {
         if id == 9101 {
             ui().rebuild_list(true);
@@ -1782,6 +2018,7 @@ fn on_command(hwnd: w::HWND, wp: w::WPARAM, lp: w::LPARAM) -> w::LRESULT {
             }
             4011 => { open_settings_dialog(hwnd); return 0; }
             4012 => { show_shortcuts_help(hwnd); return 0; }
+            4013 => { open_find_bar(hwnd); return 0; }
             4009 => { quit_app(hwnd); return 0; }
             // 以下与列表/标签右键菜单共用同一套业务动作，便于键盘与外部调用；
             // 与右键菜单保持一致的语义，避免出现「菜单里能做、命令做不到」的分叉
@@ -2023,6 +2260,7 @@ fn more_menu(hwnd: w::HWND) {
     let items = [
         (4001, "重命名便签 (F2)"),
         (4002, "历史版本恢复…"),
+        (4013, "文内查找 (Ctrl+F)"),
         (4003, "打开 / 返回 回收站"),
         (4004, "导出全部 JSON 备份…"),
         (4005, "导出当前便签为 md/txt…"),
@@ -2038,6 +2276,7 @@ fn more_menu(hwnd: w::HWND) {
     match cmd {
         4001 => rename_flow(hwnd),
         4002 => history_flow(hwnd),
+        4013 => open_find_bar(hwnd),
         4003 => toggle_trash_view(),
         4004 => export_flow(hwnd),
         4005 => export_single_flow(hwnd),
@@ -2060,7 +2299,7 @@ fn more_menu(hwnd: w::HWND) {
 }
 
 pub fn show_shortcuts_help(hwnd: w::HWND) {
-    let help = "便签快捷键一览\n\n全局热键（任何软件界面都可用）：\n  Ctrl + Alt + N   全局新建 Markdown 便签\n  Ctrl + Alt + B   唤醒并显示主窗口\n\n窗口内快捷键：\n  Ctrl + N         新建 Markdown 便签\n  Ctrl + S         立即保存\n  Ctrl + F         聚焦搜索框\n  Ctrl + E         编辑 / 预览 切换\n  Ctrl + Shift + E 左右分栏（编辑 + 预览）\n  Ctrl + Shift + T 窗口置顶 开关\n  Ctrl + Backspace 删除光标前一个词\n  Tab              插入 4 空格缩进\n  F2               重命名当前便签\n  F1               打开本快捷键说明\n  Esc              退出预览 / 清除标签与搜索筛选\n\n列表中：↑↓ 切换便签，Enter 编辑，Delete 移入回收站。\n标签面板：支持同时选中多个标签，右上角可切换「全部满足 / 任一满足」。\nMarkdown 预览：蓝色下划线链接可直接点击在浏览器打开。";
+    let help = "便签快捷键一览\n\n全局热键（任何软件界面都可用）：\n  Ctrl + Alt + N   全局新建 Markdown 便签\n  Ctrl + Alt + B   唤醒并显示主窗口\n\n窗口内快捷键：\n  Ctrl + N         新建 Markdown 便签\n  Ctrl + S         立即保存\n  Ctrl + F         文内查找（Enter 下一个 / Shift+Enter 上一个 / Esc 关闭）\n  Ctrl + Shift + F 跨笔记搜索（聚焦左侧搜索框）\n  Ctrl + E         编辑 / 预览 切换\n  Ctrl + Shift + E 左右分栏（编辑 + 预览）\n  Ctrl + Shift + T 窗口置顶 开关\n  Ctrl + Backspace 删除光标前一个词\n  Tab              插入 4 空格缩进\n  F2               重命名当前便签\n  F1               打开本快捷键说明\n  Esc              先收起查找条；否则退出预览 / 清除标签与搜索筛选\n\n列表中：↑↓ 切换便签，Enter 编辑，Delete 移入回收站。\n标签面板：支持同时选中多个标签，右上角可切换「全部满足 / 任一满足」。\nMarkdown 预览：蓝色下划线链接可直接点击在浏览器打开。";
     msgbox_info_w(hwnd, "快捷键与使用说明", help);
 }
 
@@ -3218,9 +3457,15 @@ fn pretranslate_main_shortcut(msg: &w::MSG) -> bool {
         match msg.wParam as u32 {
             0x53 if ctrl => { fallible_commit_current(); true }
             0x4E if ctrl => { new_note(main_h, "md"); true }
-            0x46 if ctrl => {
+            0x46 if ctrl && shift => {
+                // Ctrl+Shift+F：跨笔记搜索（聚焦左侧搜索框）
                 w::SetFocus(ui().search);
                 w::send_msg(ui().search, w::EM_SETSEL, 0, -1isize);
+                true
+            }
+            0x46 if ctrl => {
+                // Ctrl+F：文内查找（在编辑器内定位词组）
+                open_find_bar(main_h);
                 true
             }
             0x45 if ctrl && shift => {
@@ -3232,6 +3477,11 @@ fn pretranslate_main_shortcut(msg: &w::MSG) -> bool {
             0x54 if ctrl && shift => { toggle_window_topmost(); true }
             w::VK_F2 if !ctrl => { rename_flow(main_h); true }
             w::VK_F1 => { show_shortcuts_help(main_h); true }
+            w::VK_ESCAPE if find_bar_visible() => {
+                // 查找条开着时 Esc 先收起查找条，不要顺手清掉用户的搜索/标签筛选
+                find_set_open(ui().hwnd, false);
+                true
+            }
             w::VK_ESCAPE => {
                 let (has_tag, has_filter, mode, trash) = app::with(|st| (!st.selected_tags.is_empty(), !st.filter.trim().is_empty(), st.preview_mode, st.trash_view));
                 if trash {
