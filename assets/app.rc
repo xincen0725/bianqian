@@ -1,0 +1,28 @@
+// 应用资源：主图标 + 版本信息
+// 由 build.rs 调用 windres 编译并链接进 exe，使任务栏 / Alt+Tab / 托盘的图标来自程序自身资源。
+1 ICON "app.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,2,1,0
+PRODUCTVERSION 0,2,1,0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "bianqian"
+            VALUE "FileDescription", "轻量桌面便签"
+            VALUE "FileVersion", "0.2.1"
+            VALUE "InternalName", "bianqian"
+            VALUE "OriginalFilename", "bianqian.exe"
+            VALUE "ProductName", "bianqian"
+            VALUE "ProductVersion", "0.2.1"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

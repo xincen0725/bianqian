@@ -393,6 +393,10 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
     unsafe {
     match msg {
         w::WM_COMMAND => return on_command(hwnd, wp, lp),
+        w::WM_DROPFILES => {
+            handle_dropped_files(hwnd, wp as w::HDROP);
+            return 0;
+        }
         w::WM_KEYDOWN if find_bar_visible() => {
             // 查找条开着时，无论焦点在主窗口哪个子控件，Esc/Enter/F3 都按查找语义处理
             if find_bar_handle_key(wp) {
@@ -2127,6 +2131,83 @@ fn on_command(hwnd: w::HWND, wp: w::WPARAM, lp: w::LPARAM) -> w::LRESULT {
         }
     }
     unsafe { w::DefWindowProcW(hwnd, w::WM_COMMAND, wp, lp) }
+}
+
+/// 从资源管理器拖入 .md / .txt 文件时导入为便签。
+/// 只接受 .md/.txt，其余类型忽略并提示；导入失败的单个文件不影响其他文件。
+fn handle_dropped_files(hwnd: w::HWND, hdrop: w::HDROP) {
+    unsafe {
+        if hdrop.is_null() {
+            return;
+        }
+        let count = w::DragQueryFileW(hdrop, 0xFFFFFFFF, std::ptr::null_mut(), 0);
+        let mut paths: Vec<String> = Vec::new();
+        for i in 0..count {
+            let len = w::DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0) as usize;
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; len + 2];
+            let got = w::DragQueryFileW(hdrop, i, buf.as_mut_ptr(), (len + 1) as u32) as usize;
+            buf.truncate(got);
+            paths.push(String::from_utf16_lossy(&buf));
+        }
+        w::DragFinish(hdrop);
+        if paths.is_empty() {
+            return;
+        }
+        // 先过保存门禁：导入会切换当前打开的便签
+        if !fallible_commit_current() {
+            ui().set_status("保存失败：已取消导入，未保存内容仍在编辑器里");
+            return;
+        }
+        let mut imported = 0usize;
+        let mut skipped = 0usize;
+        let mut first_new: Option<String> = None;
+        let mut last_err: Option<String> = None;
+        for p in &paths {
+            let lower = p.to_lowercase();
+            if !(lower.ends_with(".md") || lower.ends_with(".txt")) {
+                skipped += 1;
+                continue;
+            }
+            match crate::io::import_single_file_into(std::path::Path::new(p)) {
+                Ok(note) => {
+                    if first_new.is_none() {
+                        first_new = Some(note.file.clone());
+                    }
+                    app::with(|st| st.index.notes.push(note));
+                    imported += 1;
+                }
+                Err(e) => {
+                    last_err = Some(format!("{e}"));
+                }
+            }
+        }
+        if imported > 0 {
+            app::with(|st| {
+                st.rebuild_items();
+                st.trash_view = false;
+                st.filter.clear();
+                st.selected_tags.clear();
+                crate::io::save_index(&st.index);
+            });
+            clear_filter_keep_box(Some(String::new()));
+            if let Some(f) = first_new {
+                open_note_for_ui(&f, false);
+            }
+            ui().refresh_all();
+        }
+        let mut msg = format!("已从拖入文件导入 {imported} 条便签");
+        if skipped > 0 {
+            msg.push_str(&format!("，忽略 {skipped} 个非 .md/.txt 文件"));
+        }
+        if let Some(e) = last_err {
+            msg.push_str(&format!("，部分失败：{e}"));
+        }
+        ui().set_status(&msg);
+        w::InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
 }
 
 fn on_search_changed() {

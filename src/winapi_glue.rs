@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 
 pub type HANDLE = *mut c_void;
+pub type HDROP = HANDLE;
 pub type HWND = *mut c_void;
 pub type HINSTANCE = *mut c_void;
 pub type HMODULE = *mut c_void;
@@ -375,6 +376,7 @@ pub const WM_QUERYENDSESSION: UINT = 0x0011;
 pub const WM_ENDSESSION: UINT = 0x0016;
 pub const ENDSESSION_CLOSEAPP: u32 = 0x1;
 pub const WM_SETREDRAW: UINT = 0x000B;
+pub const WM_DROPFILES: UINT = 0x0233;
 pub const WM_GETFONT: UINT = 0x0031;
 pub const WM_SETFONT: UINT = 0x0030;
 
@@ -974,6 +976,9 @@ unsafe extern "system" {
         phiconSmall: *mut HICON,
         nIcons: UINT,
     ) -> UINT;
+    pub fn DragAcceptFiles(hWnd: HWND, fAccept: BOOL);
+    pub fn DragQueryFileW(hDrop: HDROP, iFile: UINT, lpszFile: *mut u16, cch: UINT) -> UINT;
+    pub fn DragFinish(hDrop: HDROP);
 }
 
 #[link(name = "comdlg32")]

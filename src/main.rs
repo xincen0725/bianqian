@@ -108,6 +108,10 @@ fn run() -> Result<(), String> {
     wndproc::init_split_ratio_from_prefs();
     // 应用「自动换行」偏好
     wndproc::apply_wrap_pref();
+    // 接受从资源管理器拖入的 .md/.txt 文件
+    unsafe {
+        winapi_glue::DragAcceptFiles(hwnd, 1);
+    }
 
     // 按偏好应用窗口置顶
     let topmost = app::peek(|st| st.prefs.window_topmost);
