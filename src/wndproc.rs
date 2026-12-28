@@ -2335,6 +2335,8 @@ fn remind_tick() {
     let n = dues.len();
     let first_title = dues[0].title.clone();
     let files: Vec<String> = dues.iter().map(|d| d.file.clone()).collect();
+    // 一轮到点只响一次，不随队列条数重复；音效偏好由设置对话框写入 prefs.remind_sound
+    crate::remindui::play_alert(app::peek(|st| st.prefs.remind_sound));
     for d in dues {
         crate::remindui::enqueue(d);
     }
@@ -3343,6 +3345,7 @@ fn build_modal_controls(hwnd: w::HWND) {
                     }),
                     (190, "标签面板默认状态：", vec!["展开显示", "折叠收起"], if app::with(|s| s.prefs.tags_collapsed) { 1 } else { 0 }),
                     (230, "编辑器自动换行：", vec!["自动换行（默认）", "不换行（横向滚动）"], if app::with(|s| s.prefs.wrap) { 0 } else { 1 }),
+                    (270, "提醒音效：", vec!["系统提示音（默认）", "双音蜂鸣", "静音"], app::with(|s| s.prefs.remind_sound).min(2) as usize),
                 ];
                 for (y, label, items, cur) in groups {
                     let lw = w::w(label);
@@ -3359,8 +3362,8 @@ fn build_modal_controls(hwnd: w::HWND) {
                 let hk_quick = app::with(|s| s.prefs.hotkey_quick.clone());
                 let hk_show = app::with(|s| s.prefs.hotkey_show.clone());
                 for (y, label, id, value) in [
-                    (270, "速记热键：", 60, hk_quick),
-                    (306, "唤醒热键：", 61, hk_show),
+                    (310, "速记热键：", 60, hk_quick),
+                    (346, "唤醒热键：", 61, hk_show),
                 ] {
                     let lw = w::w(label);
                     w::CreateWindowExW(0, w::w("STATIC").as_ptr(), lw.as_ptr(), w::WS_CHILD | w::WS_VISIBLE, 24, y + 4, 140, 22, hwnd, std::ptr::null_mut(), inst, std::ptr::null_mut());
@@ -3371,7 +3374,7 @@ fn build_modal_controls(hwnd: w::HWND) {
                     w::send_msg(ed, w::WM_SETFONT, C::font_ui() as usize, 1);
                 }
                 let hint = w::w("热键写法：Ctrl+Alt+N / Ctrl+Shift+F2；留空表示不注册该热键");
-                w::CreateWindowExW(0, w::w("STATIC").as_ptr(), hint.as_ptr(), w::WS_CHILD | w::WS_VISIBLE, 24, 340, 440, 20, hwnd, std::ptr::null_mut(), inst, std::ptr::null_mut());
+                w::CreateWindowExW(0, w::w("STATIC").as_ptr(), hint.as_ptr(), w::WS_CHILD | w::WS_VISIBLE, 24, 380, 440, 20, hwnd, std::ptr::null_mut(), inst, std::ptr::null_mut());
                 let cur_tip = {
                     let q = crate::controls::format_hotkey(
                         crate::controls::parse_hotkey(&app::with(|s| s.prefs.hotkey_quick.clone()))
@@ -3387,8 +3390,8 @@ fn build_modal_controls(hwnd: w::HWND) {
                     format!("当前解析结果：速记 {q} · 唤醒 {s}")
                 };
                 let tipw = w::w(&cur_tip);
-                w::CreateWindowExW(0, w::w("STATIC").as_ptr(), tipw.as_ptr(), w::WS_CHILD | w::WS_VISIBLE, 24, 362, 460, 18, hwnd, std::ptr::null_mut(), inst, std::ptr::null_mut());
-                create_modal_buttons(hwnd, inst, &[("保存设置", 1), ("取消", 0)], 196, 392);
+                w::CreateWindowExW(0, w::w("STATIC").as_ptr(), tipw.as_ptr(), w::WS_CHILD | w::WS_VISIBLE, 24, 402, 460, 18, hwnd, std::ptr::null_mut(), inst, std::ptr::null_mut());
+                create_modal_buttons(hwnd, inst, &[("保存设置", 1), ("取消", 0)], 196, 434);
             }
         }
     }
@@ -3427,6 +3430,7 @@ unsafe fn set_combo_selection_from_state(st: &ModalState, hwnd: w::HWND) {
             let autosave_ms = match get_sel(150) { 0 => 800, 1 => 1500, _ => 3000 };
             let tags_collapsed = get_sel(190) == 1;
             let wrap = get_sel(230) == 0;
+            let remind_sound = get_sel(270).min(2) as u8;
             // 读取两个热键输入框
             let read_hk = |id: i32| -> String {
                 let ed = w::GetDlgItem(hwnd, id);
@@ -3445,6 +3449,7 @@ unsafe fn set_combo_selection_from_state(st: &ModalState, hwnd: w::HWND) {
                 s.prefs.autosave_ms = autosave_ms;
                 s.prefs.tags_collapsed = tags_collapsed;
                 s.prefs.wrap = wrap;
+                s.prefs.remind_sound = remind_sound;
                 s.prefs.hotkey_quick = hk_quick.clone();
                 s.prefs.hotkey_show = hk_show.clone();
                 s.save_prefs();
@@ -3902,9 +3907,9 @@ fn open_settings_dialog(parent: w::HWND) {
     unsafe {
         let inst = w::GetModuleHandleW(std::ptr::null());
         let t = w::w("偏好设置");
-        let hwnd = w::CreateWindowExW(0, w::w(CLS_DIALOG).as_ptr(), t.as_ptr(), w::WS_OVERLAPPED | w::WS_CAPTION | w::WS_SYSMENU, 0, 0, 520, 480, parent, w::NULL_MENU, inst, &mut st as *mut ModalState as *mut std::ffi::c_void);
+        let hwnd = w::CreateWindowExW(0, w::w(CLS_DIALOG).as_ptr(), t.as_ptr(), w::WS_OVERLAPPED | w::WS_CAPTION | w::WS_SYSMENU, 0, 0, 540, 566, parent, w::NULL_MENU, inst, &mut st as *mut ModalState as *mut std::ffi::c_void);
         if hwnd.is_null() { return; }
-        center_dialog_on_parent(parent, hwnd, 520, 480);
+        center_dialog_on_parent(parent, hwnd, 540, 566);
         run_modal_loop(parent, hwnd);
         if st.action == 1 {
             ui().set_status("偏好设置已保存并生效");

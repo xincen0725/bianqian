@@ -31,6 +31,23 @@ pub fn register_class(hinst: w::HINSTANCE) {
     }
 }
 
+/// 提醒音效：0 系统提示音（默认），1 双音蜂鸣，2 静音或未知值不发声。
+/// 进线程池播放，不阻塞 UI 线程，也不抢焦点。
+pub fn play_alert(sound: u8) {
+    match sound {
+        0 => unsafe {
+            w::MessageBeep(0x00000040);
+        },
+        1 => {
+            std::thread::spawn(|| unsafe {
+                w::Beep(880, 140);
+                w::Beep(1174, 200);
+            });
+        }
+        _ => {}
+    }
+}
+
 /// 待显示的到点提醒入队；当前没有弹窗时立即弹出第一条。
 pub fn enqueue(due: Due) {
     let was_idle = CURRENT.with(|c| c.borrow().is_none());

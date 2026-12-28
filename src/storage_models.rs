@@ -105,6 +105,9 @@ pub struct Prefs {
     pub hotkey_quick: String,
     #[serde(default = "pd_hotkey_show")]
     pub hotkey_show: String,
+    /// 提醒音效：0 系统提示音，1 双音蜂鸣，2 静音
+    #[serde(default)]
+    pub remind_sound: u8,
 }
 
 fn pd_hotkey_quick() -> String {
@@ -164,6 +167,7 @@ impl Default for Prefs {
             split_ratio: pd_split_ratio(),
             hotkey_quick: pd_hotkey_quick(),
             hotkey_show: pd_hotkey_show(),
+            remind_sound: 0,
         }
     }
 }

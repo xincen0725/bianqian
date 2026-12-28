@@ -819,6 +819,7 @@ unsafe extern "system" {
     pub fn SetCapture(hWnd: HWND) -> HWND;
     pub fn ReleaseCapture() -> BOOL;
     pub fn GetCapture() -> HWND;
+    pub fn MessageBeep(uType: UINT) -> BOOL;
     pub fn GetDC(hWnd: HWND) -> HDC;
     pub fn GetSysColorBrush(nIndex: i32) -> HBRUSH;
     pub fn GetSysColor(nIndex: i32) -> DWORD;
@@ -1292,6 +1293,7 @@ pub struct SYSTEMTIME {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    pub fn Beep(dwFreq: DWORD, dwDuration: DWORD) -> BOOL;
     pub fn MoveFileExW(
         lpExistingFileName: *const u16,
         lpNewFileName: *const u16,

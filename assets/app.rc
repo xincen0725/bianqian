@@ -3,8 +3,8 @@
 1 ICON "app.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,2,2,0
-PRODUCTVERSION 0,2,2,0
+FILEVERSION 0,2,4,0
+PRODUCTVERSION 0,2,4,0
 FILEOS 0x40004L
 FILETYPE 0x1L
 BEGIN
@@ -14,11 +14,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "bianqian"
             VALUE "FileDescription", "轻量桌面便签"
-            VALUE "FileVersion", "0.2.2"
+            VALUE "FileVersion", "0.2.4"
             VALUE "InternalName", "bianqian"
             VALUE "OriginalFilename", "bianqian.exe"
             VALUE "ProductName", "bianqian"
-            VALUE "ProductVersion", "0.2.2"
+            VALUE "ProductVersion", "0.2.4"
         END
     END
     BLOCK "VarFileInfo"
