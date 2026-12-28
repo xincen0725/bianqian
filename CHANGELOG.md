@@ -1,5 +1,16 @@
 # 更新记录
 
+## v0.2.3（工具栏闪退与「点不动」修复）
+
+### 修复
+- **点顶部「颜色」闪退**：仓库根目录随附的 `bianqian.exe` 仍是 v0.2.1 之前的旧构建，其 `color_menu` 在 `app::with` 闭包里再次调用同样会进 `app::with` 的 `selected_file_or_open()`，触发 `RefCell` 嵌套借用 panic；release 配置 `panic = "abort"` 直接以 `0xC0000409`（STATUS_STACK_BUFFER_OVERRUN）终止进程，Windows 事件日志两次记录偏移 `0x48515`。现已将根目录 exe 同步为最新 release 构建，并核对产物哈希与文件版本
+- **间歇性标签、菜单、卡片全部点不动（程序并未无响应）**：主窗口在工具栏按下鼠标时无条件 `SetCapture`，按在按钮之间的空白间隙时 `TOOLBAR_PRESSED` 记为 -1，抬起时只处理 `pressed >= 0` 分支，既不触发动作也不 `ReleaseCapture`；此后整机鼠标消息都被主窗口独占捕获，键盘、定时器、绘制照常，所以看起来「活着但点哪都没用」。现在只有命中真实按钮才捕获；抬起时若无待处理按钮则检查 `GetCapture() == hwnd` 兜底释放；同时删掉 `WM_CAPTURECHANGED|WM_CANCELMODE` 里重复的矛盾赋值
+- 资源版本号同步到 0.2.2（`Cargo.toml`、`assets/app.rc`）
+
+### 验证
+- 新增 `verify_toolbar_clicks.py` 38 项：空白处点击后 `GetGUIThreadInfo.hwndCapture` 为空；按钮按住拖出释放不误触发且归还捕获；捕获正常后标签面板可点击筛选与切回；9 个工具栏按钮逐一点击不崩溃、菜单项齐全、Esc 关闭后捕获归还；点「颜色」→ 键盘选「淡蓝」→ `index.json` 的 `color` 变为 0 且进程存活；先点空白再点「更多」仍能弹出菜单
+- 对照：同一脚本下旧根目录 exe 点「颜色」必现 `rc=3221226505`，新版全绿；`regress1.py` 68/68、`verify_remind.py` 63/63、`verify_remind_edges.py` 24/24
+
 ## v0.2.2（提醒 / 闹钟）
 
 ### 新功能：便签提醒

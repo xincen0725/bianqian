@@ -818,6 +818,7 @@ unsafe extern "system" {
     pub fn TrackMouseEvent(lpEventTrack: *const TRACKMOUSEEVENT) -> BOOL;
     pub fn SetCapture(hWnd: HWND) -> HWND;
     pub fn ReleaseCapture() -> BOOL;
+    pub fn GetCapture() -> HWND;
     pub fn GetDC(hWnd: HWND) -> HDC;
     pub fn GetSysColorBrush(nIndex: i32) -> HBRUSH;
     pub fn GetSysColor(nIndex: i32) -> DWORD;

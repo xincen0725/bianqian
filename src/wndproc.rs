@@ -531,9 +531,14 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
             }
             if y >= 0 && y < crate::gui::toolbar_h() {
                 let hit = draw::toolbar_hit_at(x, y).map(|(i, _)| i as i32).unwrap_or(-1);
-                TOOLBAR_PRESSED.store(hit, Ordering::Relaxed);
-                w::SetCapture(hwnd);
-                w::InvalidateRect(hwnd, std::ptr::null(), 0);
+                // 只有按在真实按钮上才捕获鼠标；按在工具栏空白处若也 SetCapture，
+                // 抬起时 pressed=-1 不会走到 ReleaseCapture，主窗口会一直持有捕获，
+                // 之后标签面板、列表、右键菜单全部收不到鼠标消息（程序却是响应的）。
+                if hit >= 0 {
+                    TOOLBAR_PRESSED.store(hit, Ordering::Relaxed);
+                    w::SetCapture(hwnd);
+                    w::InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 return 0;
             }
             // 搜索框右侧 × 按钮命中
@@ -588,10 +593,13 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
                 }
                 return 0;
             }
+            // 兜底：只要主窗口此刻还拿着捕获就释放，绝不把鼠标扣在主窗口上
+            if w::GetCapture() == hwnd {
+                w::ReleaseCapture();
+            }
             return w::DefWindowProcW(hwnd, msg, wp, lp);
         }
         w::WM_CAPTURECHANGED | w::WM_CANCELMODE => {
-            TOOLBAR_PRESSED.store(false as i32, Ordering::Relaxed);
             TOOLBAR_PRESSED.store(-1, Ordering::Relaxed);
             IS_DRAGGING_SPLIT.store(false, Ordering::Relaxed);
             IS_DRAGGING_SPLIT_PREVIEW.store(false, Ordering::Relaxed);
