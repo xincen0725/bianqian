@@ -10,6 +10,8 @@ mod gui;
 mod io;
 mod mdview;
 mod quicknote;
+mod remind;
+mod remindui;
 mod storage_models;
 mod tray;
 mod util;

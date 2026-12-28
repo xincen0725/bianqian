@@ -85,6 +85,8 @@ pub struct State {
     disk_sig: Option<(i64, u64)>,
     /// 最近一次已提交到磁盘的正文，用于区分外部修改
     last_written_body: String,
+    /// 提醒锚点（相对时间首次登记的毫秒时间），跨重启保持
+    pub reminders: crate::remind::ReminderState,
 }
 
 impl State {
@@ -114,6 +116,7 @@ impl State {
             tray_on: false,
             disk_sig: None,
             last_written_body: String::new(),
+            reminders: crate::remind::ReminderState::load(),
         };
         s.rebuild_items();
         s
@@ -160,6 +163,14 @@ impl State {
                 if self.status.starts_with("读取失败") {
                     self.status = "就绪".into();
                 }
+                let was_unread = self.note_mut_by_file(file).map(|m| m.rm_unread).unwrap_or(false);
+                if was_unread {
+                    if let Some(m) = self.note_mut_by_file(file) {
+                        m.rm_unread = false;
+                    }
+                    io::save_index(&self.index);
+                    self.rebuild_items();
+                }
                 true
             }
             Err(e) => {
@@ -193,6 +204,7 @@ impl State {
             return CommitOutcome::Nothing;
         }
         let body_lf = util::normalize_newlines(&self.body);
+        let now = util::now_ms();
 
         // 外部修改检测：磁盘签名与打开/上次保存时不一致，且磁盘当前正文既不是本地上次写入值也不是本地即将写入值
         let cur_sig = file_signature(&note);
@@ -209,9 +221,10 @@ impl State {
         if old_disk == body_lf {
             // 内容其实与磁盘一致（例如只是换行规范化差异或外部已同步），仅同步状态
             Self::refresh_note_metadata_static(&mut self.index, &file, &body_lf, false);
-            self.body = body_lf;
+            self.body = body_lf.clone();
             self.body_dirty = false;
             self.disk_sig = cur_sig;
+            self.after_body_saved(&file, &body_lf, now);
             io::save_index(&self.index);
             self.set_saved_status(true);
             return CommitOutcome::Saved;
@@ -229,11 +242,27 @@ impl State {
         self.body_dirty = false;
         self.last_written_body = body_lf.clone();
         Self::refresh_note_metadata_static(&mut self.index, &file, &body_lf, true);
+        self.after_body_saved(&file, &body_lf, now);
         io::save_index(&self.index);
         self.disk_sig = file_signature(&note).or_else(|| self.note_by_file(&file).and_then(file_signature));
         self.rebuild_items();
         self.set_saved_status(true);
         CommitOutcome::Saved
+    }
+
+    /// 正文写盘后同步提醒锚点；提醒已被删掉的便签同时清掉未读标记。
+    fn after_body_saved(&mut self, file: &str, body: &str, now: i64) {
+        let changed = self.reminders.sync_after_save(file, body, now);
+        if changed {
+            self.reminders.save();
+        }
+        if crate::remind::primary(body).is_none() {
+            if let Some(n) = self.note_mut_by_file(file) {
+                if n.rm_unread {
+                    n.rm_unread = false;
+                }
+            }
+        }
     }
 
     /// 上下文切换门禁：只有在「没有待保存内容」或「已成功写盘」时才允许继续。
@@ -326,6 +355,10 @@ impl State {
         if let Some(m) = self.note_mut_by_file(file) {
             m.deleted = true;
             m.deleted_at = now;
+            m.rm_unread = false;
+        }
+        if self.reminders.prune_file(file) {
+            self.reminders.save();
         }
         if self.open_file.as_deref() == Some(file) {
             self.open_file = None;
@@ -387,6 +420,9 @@ impl State {
             return Err(msg);
         }
         self.index.notes.retain(|x| x.file != file);
+        if self.reminders.prune_file(file) {
+            self.reminders.save();
+        }
         io::save_index(&self.index);
         self.status = "已永久删除".into();
         Ok(())
@@ -521,6 +557,179 @@ impl State {
         }
         self.rebuild_items();
         io::save_index(&self.index);
+    }
+
+    /// 编辑过程中即时登记相对/钟点/每日提醒的起始时刻，避免自动保存还没发生就错过 `+N秒` 的起点。
+    pub fn anchor_relative_reminders(&mut self, file: &str, body: &str, now: i64) -> bool {
+        let mut changed = false;
+        for m in crate::remind::parse_metas(body) {
+            if !matches!(m.when, crate::remind::When::At(_)) && self.reminders.anchor(file, &m).is_none() {
+                self.reminders.register(file, &m, now);
+                changed = true;
+            }
+        }
+        if changed {
+            self.reminders.save();
+        }
+        changed
+    }
+
+    /// 设置（Some）或清除（None）一条便签的提醒：改写正文里的 `@提醒` 行，写盘前先留历史快照。
+    pub fn set_reminder_for_file(&mut self, file: &str, meta: Option<&crate::remind::Meta>) -> Result<(), String> {
+        let Some(n) = self.note_by_file(file).cloned() else {
+            return Err("便签不存在".into());
+        };
+        if n.deleted {
+            return Err("回收站里的便签不能设置提醒".into());
+        }
+        let is_open = self.open_file.as_deref() == Some(file);
+        if is_open && self.body_dirty {
+            if self.commit_body() == CommitOutcome::Failed {
+                return Err("当前便签有未保存内容且写盘失败，已取消修改提醒".into());
+            }
+        }
+        let old = if is_open {
+            self.body.clone()
+        } else {
+            io::read_body_checked(&n).map_err(|e| format!("读取正文失败: {e}"))?
+        };
+        let new_body = match meta {
+            Some(m) => crate::remind::set_reminder(&old, m),
+            None => match crate::remind::clear_reminder(&old) {
+                Some(b) => b,
+                None => return Ok(()),
+            },
+        };
+        self.replace_note_body(&n, &old, &new_body, is_open)
+    }
+
+    /// 从弹窗「稍后提醒」：在正文末尾追加一条新的绝对时间提醒，不动已有提醒行。
+    pub fn snooze_reminder(&mut self, file: &str, text: &str, until: i64) -> bool {
+        let Some(n) = self.note_by_file(file).cloned() else { return false };
+        if n.deleted {
+            return false;
+        }
+        let is_open = self.open_file.as_deref() == Some(file);
+        if is_open && self.body_dirty {
+            if self.commit_body() == CommitOutcome::Failed {
+                return false;
+            }
+        }
+        let old = if is_open { self.body.clone() } else { io::read_body(&n) };
+        let meta = crate::remind::Meta {
+            when: crate::remind::When::At(until),
+            text: text.trim().chars().take(80).collect(),
+        };
+        let new_body = crate::remind::append_line(&old, &meta);
+        self.replace_note_body(&n, &old, &new_body, is_open).is_ok()
+    }
+
+    fn replace_note_body(&mut self, n: &Note, old: &str, new_body: &str, is_open: bool) -> Result<(), String> {
+        if new_body == old {
+            return Ok(());
+        }
+        let file = n.file.clone();
+        io::save_history_snapshot(n, old, &n.kind);
+        if let Err(e) = io::write_body(n, new_body) {
+            return Err(format!("写盘失败: {e}"));
+        }
+        let now = util::now_ms();
+        Self::refresh_note_metadata_static(&mut self.index, &file, new_body, true);
+        if let Some(m) = self.note_mut_by_file(&file) {
+            m.rm_unread = false;
+            m.updated = now;
+        }
+        self.reminders.sync_after_save(&file, new_body, now);
+        self.reminders.save();
+        io::save_index(&self.index);
+        if is_open {
+            self.sync_open_editor_after_meta_write(&file, new_body);
+        }
+        self.rebuild_items();
+        Ok(())
+    }
+
+    /// 扫描全部未删除便签，返回本次到点的提醒；绝对时间提醒触发后从正文移除，
+    /// 每日提醒保留正文只推进去重水位。第二个返回值表示是否有提醒因写盘失败未能触发。
+    pub fn fire_due_reminders(&mut self, now: i64) -> (Vec<crate::remind::Due>, bool) {
+        use crate::remind::{self, When};
+        let notes: Vec<Note> = self.index.notes.iter().filter(|n| !n.deleted).cloned().collect();
+        let mut found: Vec<(crate::remind::Due, crate::remind::Meta)> = Vec::new();
+        let mut state_changed = false;
+        for n in &notes {
+            let body = if self.open_file.as_deref() == Some(n.file.as_str()) {
+                self.body.clone()
+            } else {
+                io::read_body(n)
+            };
+            let metas = remind::parse_metas(&body);
+            if metas.is_empty() {
+                continue;
+            }
+            for m in &metas {
+                // 先登记锚点（相对/钟点/每日提醒首次出现时刻），再判断是否到点
+                if !matches!(m.when, When::At(_)) && self.reminders.anchor(&n.file, m).is_none() {
+                    self.reminders.register(&n.file, m, now);
+                    state_changed = true;
+                }
+            }
+            for m in &metas {
+                if let Some(occ) = self.reminders.due_occurrence(&n.file, m, now) {
+                    found.push((
+                        remind::Due {
+                            file: n.file.clone(),
+                            title: n.title.clone(),
+                            occ_ms: occ,
+                            text: m.text.clone(),
+                        },
+                        m.clone(),
+                    ));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut write_failed = false;
+        for (d, meta) in found {
+            let Some(n) = self.note_by_file(&d.file).cloned() else { continue };
+            if n.deleted {
+                continue;
+            }
+            let is_open = self.open_file.as_deref() == Some(d.file.as_str());
+            let orig = if is_open { self.body.clone() } else { io::read_body(&n) };
+            let new_body = remind::remove_occurrence(&orig, &meta.when);
+            if new_body != orig {
+                io::save_history_snapshot(&n, &orig, &n.kind);
+                if io::write_body(&n, &new_body).is_err() {
+                    self.status = format!("提醒已到点，但写回便签失败：{}", d.title);
+                    write_failed = true;
+                    continue;
+                }
+            }
+            self.reminders.mark_fired(&d.file, &meta, d.occ_ms, now);
+            state_changed = true;
+            if let Some(nm) = self.note_mut_by_file(&d.file) {
+                nm.rm_unread = !is_open;
+                if n.kind == "md" {
+                    nm.tags = util::parse_tags_from_body(&new_body);
+                }
+            }
+            self.reminders.sync_after_save(&d.file, &new_body, now);
+            if is_open {
+                self.body = new_body.clone();
+                self.last_written_body = new_body.clone();
+                self.body_dirty = false;
+                self.disk_sig = self.note_by_file(&d.file).and_then(file_signature);
+            }
+            out.push(d);
+        }
+        if !out.is_empty() {
+            self.rebuild_items();
+            io::save_index(&self.index);
+        }
+        if state_changed {
+            self.reminders.save();
+        }
+        (out, write_failed)
     }
 
     pub fn visible(&self) -> Vec<Note> {

@@ -23,6 +23,9 @@ pub struct Note {
     pub deleted_at: Timestamp,
     #[serde(default)]
     pub custom_title: bool,
+    /// 有未读的到点提醒：卡片加提醒标记，打开该便签后清除
+    #[serde(default)]
+    pub rm_unread: bool,
     pub created: Timestamp,
     pub updated: Timestamp,
 }
@@ -40,6 +43,7 @@ impl Note {
             deleted: false,
             deleted_at: 0,
             custom_title: false,
+            rm_unread: false,
             created: now,
             updated: now,
         }

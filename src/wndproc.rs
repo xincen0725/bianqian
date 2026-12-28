@@ -650,6 +650,8 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
                     }
                     w::InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
+            } else if wp == C::TIMER_REMIND {
+                remind_tick();
             }
             return 0;
         }
@@ -741,7 +743,9 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
             w::KillTimer(hwnd, C::TIMER_AUTOSAVE);
             w::KillTimer(hwnd, C::TIMER_EXTERNAL_POLL);
             w::KillTimer(hwnd, C::TIMER_TOOLTIP);
+            w::KillTimer(hwnd, C::TIMER_REMIND);
             crate::quicknote::destroy_if_any();
+            crate::remindui::destroy();
             w::PostQuitMessage(0);
             return 0;
         }
@@ -2125,6 +2129,7 @@ fn on_command(hwnd: w::HWND, wp: w::WPARAM, lp: w::LPARAM) -> w::LRESULT {
             }
             4011 => { open_settings_dialog(hwnd); return 0; }
             4012 => { show_shortcuts_help(hwnd); return 0; }
+            4014 => { reminder_flow(hwnd); return 0; }
             4013 => { open_find_bar(hwnd); return 0; }
             4020 => { set_preview_mode(hwnd, 0); return 0; }
             4021 => { set_preview_mode(hwnd, 2); return 0; }
@@ -2143,6 +2148,8 @@ fn on_command(hwnd: w::HWND, wp: w::WPARAM, lp: w::LPARAM) -> w::LRESULT {
                 return 0;
             }
             5201 => { clear_tags_for_open(); return 0; }
+            5202 => { export_single_flow(hwnd); return 0; }
+            5203 => { delete_open(hwnd); return 0; }
             c if (5100..=5105).contains(&c) => {
                 if let Some(f) = selected_file_or_open() {
                     app::with(|st| st.set_color_for_file(&f, (c - 5100) as i32));
@@ -2270,14 +2277,22 @@ fn on_editor_changed(hwnd: w::HWND) {
     if app::with(|st| st.trash_view || st.open_file.is_none()) {
         return;
     }
+    // 把文本框内容同步进内存：标题栏的提醒摘要、分栏实时预览都不必等 1.5s 自动保存
+    read_editor_to_state();
     app::with(|st| st.body_dirty = true);
     ui().sync_title();
-    // 分栏/预览模式下把文本框内容同步进内存并刷新预览，不必等 1.5s 自动保存写盘
     let mode = app::peek(|st| st.preview_mode);
     if mode != 0 {
-        read_editor_to_state();
         unsafe { w::InvalidateRect(ui().preview, std::ptr::null(), 0); }
     }
+    // 相对/钟点/每日提醒在敲下的那一刻就登记起点，即使自动保存尚未触发也按首次输入时间计时
+    let now = crate::util::now_ms();
+    app::with(|st| {
+        if let Some(f) = st.open_file.clone() {
+            let b = st.body.clone();
+            st.anchor_relative_reminders(&f, &b, now);
+        }
+    });
     unsafe {
         w::SetTimer(hwnd, C::TIMER_AUTOSAVE, app::with(|st| st.prefs.autosave_ms).clamp(300, 10000) as u32, 0);
         w::InvalidateRect(ui().hwnd, std::ptr::null(), 0);
@@ -2291,6 +2306,136 @@ fn autosave_tick(_hwnd: w::HWND) {
     if app::peek(|st| st.preview_mode == 2) {
         unsafe { w::InvalidateRect(ui().preview, std::ptr::null(), 0); }
     }
+}
+
+/// 提醒检查：把编辑器里的最新输入同步进内存后扫描全部便签，到点的入弹窗队列。
+/// 弹窗不抢焦点；只有用户点了「打开便签」才把主窗口提到前台。
+fn remind_tick() {
+    let now = crate::util::now_ms();
+    let (dues, write_failed) = app::with(|st| st.fire_due_reminders(now));
+    if dues.is_empty() {
+        if write_failed {
+            unsafe { w::InvalidateRect(ui().hwnd, std::ptr::null(), 0); }
+        }
+        return;
+    }
+    // 引擎可能改写了当前打开的便签（移除已触发的一次性提醒行），把编辑器同步成最新正文
+    let open_edit = app::peek(|st| st.open_file.is_some() && !st.trash_view);
+    if open_edit {
+        resync_editor_preserving_caret();
+    }
+    let n = dues.len();
+    let first_title = dues[0].title.clone();
+    let files: Vec<String> = dues.iter().map(|d| d.file.clone()).collect();
+    for d in dues {
+        crate::remindui::enqueue(d);
+    }
+    // 正在看的那条便签不需要「未读」角标
+    app::with(|st| {
+        if !st.trash_view {
+            if let Some(of) = st.open_file.clone() {
+                if files.iter().any(|f| f == &of) {
+                    if let Some(nm) = st.note_mut_by_file(&of) {
+                        nm.rm_unread = false;
+                    }
+                    crate::io::save_index(&st.index);
+                }
+            }
+        }
+    });
+    ui().rebuild_list(true);
+    ui().rebuild_tags();
+    ui().redraw_all();
+    ui().sync_title();
+    ui().set_status(&if n == 1 {
+        format!("提醒时间到：{first_title}（右下角弹窗可打开便签或稍后提醒）")
+    } else {
+        format!("有 {n} 条提醒到点：{first_title} 等（右下角逐个显示）")
+    });
+}
+
+/// 把编辑器文本换成内存里的最新正文，同时把光标按「删掉的前缀长度」平移回原位置，
+/// 避免提醒到点移除一行后用户后续输入的字符被插到文首。
+fn resync_editor_preserving_caret() {
+    unsafe {
+        let edit = ui().edit;
+        if edit.is_null() || w::IsWindow(edit) == 0 {
+            return;
+        }
+        let old_raw = w::get_window_text(edit);
+        let old_lf = crate::util::normalize_newlines(&old_raw);
+        let new_lf = app::peek(|st| st.body.clone());
+        if old_lf == new_lf {
+            return;
+        }
+        let new_crlf = crate::util::to_crlf(&new_lf);
+        let old_wide: Vec<u16> = old_raw.encode_utf16().collect();
+        let new_wide: Vec<u16> = new_crlf.encode_utf16().collect();
+        let mut start: u32 = 0;
+        let mut end: u32 = 0;
+        w::send_msg(edit, w::EM_GETSEL, &mut start as *mut u32 as usize, &mut end as *mut u32 as isize);
+        let mut prefix = 0usize;
+        while prefix < old_wide.len() && prefix < new_wide.len() && old_wide[prefix] == new_wide[prefix] {
+            prefix += 1;
+        }
+        let removed = old_wide.len().saturating_sub(new_wide.len());
+        let map = |pos: u32| -> usize {
+            let p = pos as usize;
+            let np = if p > prefix { p.saturating_sub(removed) } else { p };
+            np.min(new_wide.len())
+        };
+        let ns = map(start);
+        let ne = map(end).max(ns);
+        fill_editor_from_state();
+        w::send_msg(edit, w::EM_SETSEL, ns, ne as isize);
+        w::send_msg(edit, w::EM_SCROLLCARET, 0, 0);
+    }
+}
+
+/// 弹窗「打开便签」：退出筛选/回收站视图，定位到提醒来源便签并聚焦编辑器。
+pub fn open_reminder_note(file: &str) {
+    let Some(h) = crate::gui::global_hwnd() else { return };
+    let Some((title, deleted)) = app::peek(|st| st.note_by_file(file).map(|n| (n.title.clone(), n.deleted))) else {
+        return;
+    };
+    if deleted {
+        ui().set_status("该提醒来自回收站里的便签，已忽略打开请求");
+        return;
+    }
+    unsafe {
+        if w::IsIconic(h) != 0 {
+            w::ShowWindow(h, w::SW_RESTORE);
+        }
+        w::ShowWindow(h, w::SW_SHOW);
+        w::SetForegroundWindow(h);
+    }
+    if !fallible_commit_current() {
+        return;
+    }
+    let need_unfilter = app::peek(|st| st.trash_view || !st.filter.trim().is_empty() || !st.selected_tags.is_empty());
+    if need_unfilter {
+        app::with(|st| {
+            st.trash_view = false;
+            st.filter.clear();
+            st.selected_tags.clear();
+        });
+        clear_filter_keep_box(Some(String::new()));
+    }
+    ui().rebuild_list(true);
+    ui().rebuild_tags();
+    if switch_open_note(file, true) {
+        ui().refresh_all();
+        ui().set_status(&format!("已打开提醒来源便签：{title}"));
+    }
+}
+
+/// 提醒正文被界面流程或弹窗改写后，把编辑器、列表、标签和标题栏同步到最新正文。
+pub fn refresh_after_reminder_body_change() {
+    let open_edit = app::peek(|st| st.open_file.is_some() && !st.trash_view);
+    if open_edit && !ui().edit.is_null() && unsafe { w::IsWindow(ui().edit) } != 0 {
+        fill_editor_from_state();
+    }
+    ui().refresh_all();
 }
 
 fn poll_external_tick() {
@@ -2446,6 +2591,7 @@ fn more_menu(hwnd: w::HWND) {
     let idx = draw::current_toolbar_rects().len().saturating_sub(1);
     let items = [
         (4001, "重命名便签 (F2)"),
+        (4014, "设置提醒…"),
         (4002, "历史版本恢复…"),
         (4013, "文内查找 (Ctrl+F)"),
         (4003, "打开 / 返回 回收站"),
@@ -2462,6 +2608,7 @@ fn more_menu(hwnd: w::HWND) {
     let cmd = popup_toolbar_menu(hwnd, idx, &items, None);
     match cmd {
         4001 => rename_flow(hwnd),
+        4014 => reminder_flow(hwnd),
         4002 => history_flow(hwnd),
         4013 => open_find_bar(hwnd),
         4003 => toggle_trash_view(),
@@ -2486,7 +2633,7 @@ fn more_menu(hwnd: w::HWND) {
 }
 
 pub fn show_shortcuts_help(hwnd: w::HWND) {
-    let help = "便签快捷键一览\n\n全局热键（任何软件界面都可用，可在「偏好设置」里改成别的组合；被占用时启动日志会点名）：\n  Ctrl + Alt + N   全局新建 Markdown 便签\n  Ctrl + Alt + B   唤醒并显示主窗口\n\n窗口内快捷键：\n  Ctrl + N         新建 Markdown 便签\n  Ctrl + S         立即保存\n  Ctrl + F         文内查找（Enter 下一个 / Shift+Enter 上一个 / Esc 关闭）\n  Ctrl + Shift + F 跨笔记搜索（聚焦左侧搜索框）\n  Ctrl + E         编辑 / 预览 切换\n  Ctrl + Shift + E 左右分栏（编辑 + 预览）\n  Ctrl + Shift + T 窗口置顶 开关\n  Ctrl + Backspace 删除光标前一个词\n  Tab              插入 4 空格缩进\n  F2               重命名当前便签\n  F1               打开本快捷键说明\n  Esc              先收起查找条；否则退出预览 / 清除标签与搜索筛选\n\n列表中：↑↓ 切换便签，Enter 编辑，Delete 移入回收站。\n标签面板：支持同时选中多个标签，右上角可切换「全部满足 / 任一满足」。\nMarkdown 预览：蓝色下划线链接可直接点击在浏览器打开。";
+    let help = "便签快捷键一览\n\n全局热键（任何软件界面都可用，可在「偏好设置」里改成别的组合；被占用时启动日志会点名）：\n  Ctrl + Alt + N   全局新建 Markdown 便签\n  Ctrl + Alt + B   唤醒并显示主窗口\n\n窗口内快捷键：\n  Ctrl + N         新建 Markdown 便签\n  Ctrl + S         立即保存\n  Ctrl + F         文内查找（Enter 下一个 / Shift+Enter 上一个 / Esc 关闭）\n  Ctrl + Shift + F 跨笔记搜索（聚焦左侧搜索框）\n  Ctrl + E         编辑 / 预览 切换\n  Ctrl + Shift + E 左右分栏（编辑 + 预览）\n  Ctrl + Shift + T 窗口置顶 开关\n  Ctrl + Backspace 删除光标前一个词\n  Tab              插入 4 空格缩进\n  F2               重命名当前便签\n  F1               打开本快捷键说明\n  Esc              先收起查找条；否则退出预览 / 清除标签与搜索筛选\n\n列表中：↑↓ 切换便签，Enter 编辑，Delete 移入回收站。\n标签面板：支持同时选中多个标签，右上角可切换「全部满足 / 任一满足」。\nMarkdown 预览：蓝色下划线链接可直接点击在浏览器打开。\n\n提醒：在便签正文里单独写一行「@提醒 时间 说明」，或在「更多」/ 右键菜单选「设置提醒…」。\n  例：@提醒 +30m 喝水（首次输入起计时，只响一次）\n      @提醒 09:30 站会（下一次到这个钟点，只响一次）\n      @提醒 每天 09:00 晨会（每天重复）\n      @提醒 2026-12-29 14:30 交周报（指定日期时刻）\n  到点后屏幕右下角弹出提醒卡（不抢焦点），可「打开便签」「稍后 5 分钟」或「知道了」；\n  一次性提醒触发后该行自动从正文移除，每日提醒保留并在第二天同一时刻再次提醒。";
     msgbox_info_w(hwnd, "快捷键与使用说明", help);
 }
 
@@ -2515,6 +2662,8 @@ fn list_context_menu(hwnd: w::HWND) {
                 add(5100 + i, n, cur_color == i as i32);
             }
             add(5106, "无色", cur_color < 0);
+            w::AppendMenuW(menu, w::MF_SEPARATOR, 0, std::ptr::null());
+            add(5204, "设置提醒…", false);
             w::AppendMenuW(menu, w::MF_SEPARATOR, 0, std::ptr::null());
             add(5201, "清空此便签的全部标签", false);
             add(5202, "导出为 md/txt…", false);
@@ -2546,6 +2695,7 @@ fn list_context_menu(hwnd: w::HWND) {
             5201 => clear_tags_for_open(),
             5202 => export_single_flow(hwnd),
             5203 => delete_open(hwnd),
+            5204 => reminder_flow(hwnd),
             _ => {}
         }
     }
@@ -2979,6 +3129,7 @@ enum DialogKind {
     Input,
     History { snaps: Vec<String> },
     Settings,
+    Remind { body: String },
 }
 
 struct ModalState {
@@ -3123,6 +3274,55 @@ fn build_modal_controls(hwnd: w::HWND) {
                 // 用精确时间标签重新填充（通过临时窗口属性太绕，直接在创建后由外部填充带时间的标签）
                 w::send_msg(lb, w::LB_RESETCONTENT, 0, 0);
                 // 外部调用方在 CreateWindowExW 返回后立即填充精确时间字符串并设首项选中
+            }
+            DialogKind::Remind { body } => {
+                let sc = |v: i32| crate::gui::dpi_scale(v);
+                let cur = crate::remind::primary(body);
+                let has_reminder = cur.is_some();
+                let dlg_w = w::client_rect(hwnd).w().max(sc(560));
+                let content_w = (dlg_w - sc(44)).max(sc(240));
+                let prompt = "提醒时间（可跟说明文字）。例：20分钟后 喝水 · 明天 09:00 交周报 · 每天 09:00 站会 · 2026-12-29 14:30";
+                st.prompt = prompt.to_string();
+                let lbl_h = prompt_height(hwnd, prompt, content_w, sc(4));
+                let lbl = w::CreateWindowExW(
+                    0, w::w("STATIC").as_ptr(), w::w(prompt).as_ptr(),
+                    w::WS_CHILD | w::WS_VISIBLE | w::SS_LEFT | w::SS_EDITCONTROL,
+                    sc(22), sc(12), content_w, lbl_h, hwnd, 9 as *mut std::ffi::c_void, inst, std::ptr::null_mut(),
+                );
+                w::send_msg(lbl, w::WM_SETFONT, C::font_ui() as usize, 1);
+                let ed_top = sc(12) + lbl_h + sc(10);
+                let ed = w::CreateWindowExW(
+                    w::WS_EX_CLIENTEDGE, w::w("EDIT").as_ptr(), w::w(&st.text_result).as_ptr(),
+                    w::WS_CHILD | w::WS_VISIBLE | w::WS_TABSTOP | w::ES_LEFT | w::ES_AUTOHSCROLL,
+                    sc(22), ed_top, content_w, sc(30),
+                    hwnd, 10 as *mut std::ffi::c_void, inst, std::ptr::null_mut(),
+                );
+                w::send_msg(ed, w::WM_SETFONT, C::font_ui() as usize, 1);
+                w::send_msg(ed, w::EM_SETMARGINS, w::EC_LEFTMARGIN | w::EC_RIGHTMARGIN, (10 & 0xFFFF) | ((10 & 0xFFFF) << 16));
+                let old = w::SetWindowLongPtrW(ed, w::GWL_WNDPROC, modal_edit_raw as *const () as isize);
+                MODAL_OLD_PROC.with(|p| p.set(old));
+                // 状态/错误提示行：初始显示当前提醒或留空，校验失败时在这里给出原因
+                let status = match &cur {
+                    Some(m) => format!("当前提醒：{} · 正文里的 @提醒 行如下\n{}", m.display(), st.text_result),
+                    None => "当前没有提醒".to_string(),
+                };
+                let stl = w::CreateWindowExW(
+                    0, w::w("STATIC").as_ptr(), w::w(&status).as_ptr(),
+                    w::WS_CHILD | w::WS_VISIBLE | w::SS_LEFT | w::SS_EDITCONTROL,
+                    sc(22), ed_top + sc(44), content_w, sc(44), hwnd, 70 as *mut std::ffi::c_void, inst, std::ptr::null_mut(),
+                );
+                w::send_msg(stl, w::WM_SETFONT, C::font_small() as usize, 1);
+                let by = ed_top + sc(96);
+                let buttons: Vec<(&str, i32)> = if has_reminder {
+                    vec![("确定", 1), ("清除提醒", 3), ("取消", 0)]
+                } else {
+                    vec![("确定", 1), ("取消", 0)]
+                };
+                let total: i32 = buttons.iter().map(|(l, _)| sc(if l.chars().count() > 8 { 162 } else { 92 })).sum::<i32>() + sc(8) * (buttons.len() as i32 - 1);
+                create_modal_buttons(hwnd, inst, &buttons, (dlg_w - sc(22) - total).max(sc(12)), by);
+                w::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, sc(580), by + sc(34) + sc(46), w::SWP_NOMOVE | w::SWP_NOZORDER);
+                w::send_msg(ed, w::EM_SETSEL, 0, -1isize);
+                w::SetFocus(ed);
             }
             DialogKind::Settings => {
                 let groups = [
@@ -3397,6 +3597,27 @@ fn modal_raw_impl(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w::L
                         let ed = w::GetDlgItem(hwnd, 10);
                         st.text_result = w::get_window_text(ed);
                     }
+                    if matches!(st.kind, DialogKind::Remind { .. }) && action == 1 {
+                        let ed = w::GetDlgItem(hwnd, 10);
+                        let typed = w::get_window_text(ed);
+                        match crate::remind::parse_user_input(&typed, crate::util::now_ms()) {
+                            Ok(meta) => {
+                                st.text_result = crate::remind::input_prefill(&meta);
+                            }
+                            Err(msg) => {
+                                // 写法不认识：不关闭对话框，在原位显示原因，让用户改完再确定
+                                let first = msg.lines().next().unwrap_or("").to_string();
+                                let stl = w::GetDlgItem(hwnd, 70);
+                                if !stl.is_null() {
+                                    w::set_window_text(stl, &first);
+                                    w::InvalidateRect(stl, std::ptr::null(), 1);
+                                }
+                                w::SetFocus(ed);
+                                w::send_msg(ed, w::EM_SETSEL, 0, -1isize);
+                                return 0;
+                            }
+                        }
+                    }
                     if action != 0 && matches!(st.kind, DialogKind::Settings) {
                         set_combo_selection_from_state(st, hwnd);
                     }
@@ -3582,6 +3803,92 @@ fn history_dialog(parent: w::HWND, title: &str, times: &[&str], snaps: &[String]
     }
 }
 
+/// 提醒设置对话框：回填当前提醒（或示例提示），确定返回 Some(输入文本)，清除返回 Some("")，取消返回 None。
+/// 返回值约定：Ok(Some(meta)) 设置，Ok(None) 清除，Err(()) 取消。
+fn reminder_dialog(parent: w::HWND, title: &str, body: &str) -> Result<Option<crate::remind::Meta>, ()> {
+    let cur = crate::remind::primary(body);
+    let initial = match &cur {
+        Some(m) => crate::remind::input_prefill(m),
+        None => String::new(),
+    };
+    let mut st = ModalState {
+        kind: DialogKind::Remind { body: body.to_string() },
+        action: 0,
+        text_result: initial,
+        selected_idx: 0,
+        prompt: String::new(),
+    };
+    unsafe {
+        let inst = w::GetModuleHandleW(std::ptr::null());
+        let t = w::w(title);
+        let sc = |v: i32| crate::gui::dpi_scale(v);
+        let dlg_w = sc(580);
+        let dlg_h = sc(280);
+        let hwnd = w::CreateWindowExW(0, w::w(CLS_DIALOG).as_ptr(), t.as_ptr(), w::WS_OVERLAPPED | w::WS_CAPTION | w::WS_SYSMENU, 0, 0, dlg_w, dlg_h, parent, w::NULL_MENU, inst, &mut st as *mut ModalState as *mut std::ffi::c_void);
+        if hwnd.is_null() {
+            return Err(());
+        }
+        center_dialog_on_parent(parent, hwnd, dlg_w, dlg_h);
+        crate::wndproc::set_titlebar_dark_pub(hwnd, C::is_dark());
+        run_modal_loop(parent, hwnd);
+    }
+    match st.action {
+        1 => match crate::remind::parse_user_input(&st.text_result, crate::util::now_ms()) {
+            Ok(m) => Ok(Some(m)),
+            Err(_) => Err(()),
+        },
+        3 => Ok(None),
+        _ => Err(()),
+    }
+}
+
+fn reminder_flow(hwnd: w::HWND) {
+    let Some(file) = selected_file_or_open() else {
+        ui().set_status("请先选择一条便签");
+        return;
+    };
+    let (deleted, title) = app::peek(|st| match st.note_by_file(&file) {
+        Some(n) => (n.deleted, n.title.clone()),
+        None => (true, String::new()),
+    });
+    if deleted {
+        ui().set_status("回收站里的便签不能设置提醒，请先恢复");
+        return;
+    }
+    // 以编辑器内存里的最新正文为准（未保存的 @提醒 行也算数）
+    if !fallible_commit_current() {
+        ui().set_status("保存失败：已取消设置提醒，未保存内容仍在编辑器里");
+        return;
+    }
+    let body = app::peek(|st| {
+        if st.open_file.as_deref() == Some(file.as_str()) {
+            st.body.clone()
+        } else {
+            st.note_by_file(&file).map(crate::io::read_body).unwrap_or_default()
+        }
+    });
+    let dlg_title = format!("设置提醒 - {title}");
+    match reminder_dialog(hwnd, &dlg_title, &body) {
+        Ok(Some(meta)) => {
+            let r = app::with(|st| st.set_reminder_for_file(&file, Some(&meta)));
+            refresh_after_reminder_body_change();
+            match r {
+                Ok(()) => ui().set_status(&format!("已设置提醒：{}（{}）", meta.display(), meta.text)),
+                Err(e) => ui().set_status(&format!("设置提醒失败：{e}")),
+            }
+        }
+        Ok(None) => {
+            let r = app::with(|st| st.set_reminder_for_file(&file, None));
+            refresh_after_reminder_body_change();
+            match r {
+                Ok(()) => ui().set_status("已清除该便签的提醒（修改前已留档历史）"),
+                Err(e) => ui().set_status(&format!("清除提醒失败：{e}")),
+            }
+        }
+        Err(()) => {}
+    }
+}
+
 fn open_settings_dialog(parent: w::HWND) {
     let mut st = ModalState { kind: DialogKind::Settings, action: 0, text_result: String::new(), selected_idx: 0, prompt: String::new() };
     unsafe {
@@ -3674,6 +3981,8 @@ pub fn tray_new_note(hwnd: w::HWND, kind: &str) {
 pub fn message_loop(_ui: &MainUi) -> Result<(), String> {
     unsafe {
         w::SetTimer(ui().hwnd, C::TIMER_EXTERNAL_POLL, 1500, 0);
+        w::SetTimer(ui().hwnd, C::TIMER_REMIND, C::REMIND_TICK_MS, 0);
+        remind_tick();
         let mut msg: w::MSG = std::mem::zeroed();
         while w::GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             if msg.message == w::WM_KEYDOWN && pretranslate_main_shortcut(&msg) {

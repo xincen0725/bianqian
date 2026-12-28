@@ -364,6 +364,10 @@ pub struct CardView {
     pub pinned: bool,
     pub deleted: bool,
     pub summary: String,
+    /// 待响的提醒摘要（如 "今天 14:30"），没有提醒时为空
+    pub reminder: String,
+    /// 到点未读
+    pub rm_unread: bool,
 }
 
 thread_local! {
@@ -380,10 +384,11 @@ pub fn is_compact_list() -> bool {
 pub fn rebuild_card_cache() {
     let (items, compact) = app::with(|st| {
         let list: Vec<CardView> = st.visible().into_iter().map(|n| {
-            let summary = if n.deleted {
-                format!("移入于 {} · 30 天内可恢复", crate::util::format_when(n.deleted_at))
+            let (summary, reminder) = if n.deleted {
+                (format!("移入于 {} · 30 天内可恢复", crate::util::format_when(n.deleted_at)), String::new())
             } else {
-                crate::util::snippet(&crate::io::read_body(&n), 90)
+                let body = crate::io::read_body(&n);
+                (crate::util::snippet(&body, 90), crate::remind::primary_display(&body).unwrap_or_default())
             };
             CardView {
                 title: n.title,
@@ -392,6 +397,8 @@ pub fn rebuild_card_cache() {
                 pinned: n.pinned,
                 deleted: n.deleted,
                 summary,
+                reminder,
+                rm_unread: n.rm_unread,
             }
         }).collect();
         (list, st.prefs.compact_list)
@@ -547,6 +554,21 @@ fn draw_card_item(hdc: w::HDC, card: &w::RECT, note: &CardView, selected: bool, 
     let title_font = C::font_ui_bold();
     let small = C::font_small();
     let tr = w::RECT { left: pad_l, top: card.top + sc(5), right: pad_r, bottom: card.top + sc(27) };
+    // 右侧提醒标记：待响的显示计划时间；到点未读的显示实心强调色圆点文字
+    let mut tr_right = pad_r;
+    if !note.deleted && !note.reminder.is_empty() {
+        let label = format!("⏰ {}", note.reminder);
+        let tw = measure(hdc, small, &label);
+        let rr = w::RECT { left: (pad_r - tw - sc(4)).max(pad_l), top: card.top + sc(6), right: pad_r, bottom: card.top + sc(26) };
+        if rr.left > pad_l + sc(60) {
+            text_rect_font(
+                hdc, small, &rr, &label, w::DT_RIGHT | w::DT_SINGLELINE | w::DT_VCENTER,
+                if note.rm_unread { C::c_accent_dark() } else { C::c_dim() },
+            );
+            tr_right = rr.left - sc(6);
+        }
+    }
+    let tr = w::RECT { left: tr.left, top: tr.top, right: tr_right.max(tr.left + sc(30)), bottom: tr.bottom };
     let mut title = note.title.clone();
     if note.deleted {
         title = format!("🗑 {}", title);
@@ -807,7 +829,11 @@ pub fn draw_docbar(hdc: w::HDC, rc: &w::RECT) {
     round_rect(hdc, &badge_rc, sc(4), C::c_accent_bg(), C::c_accent_border());
     text_rect_font(hdc, C::font_small(), &badge_rc, badge_text, w::DT_CENTER | w::DT_VCENTER | w::DT_SINGLELINE, C::c_accent_dark());
 
-    let meta = format!("{} 字 · 更新于 {} · {} 个标签", chars, crate::util::format_when(updated), tag_n);
+    let rm = crate::remind::primary_display(&app::peek(|st| st.body.clone()).replace("\r\n", "\n"));
+    let mut meta = format!("{} 字 · 更新于 {} · {} 个标签", chars, crate::util::format_when(updated), tag_n);
+    if let Some(r) = rm {
+        meta.push_str(&format!(" · 提醒 {r}"));
+    }
     let meta_w = measure(hdc, C::font_small(), &meta) + sc(12);
     let tr = w::RECT { left: sc(56), top: 0, right: (rc.right - meta_w - sc(12)).max(sc(70)), bottom: rc.bottom };
     text_rect_font(hdc, C::font_doc_title(), &tr, &title, w::DT_LEFT | w::DT_VCENTER | w::DT_SINGLELINE | w::DT_END_ELLIPSIS, C::c_text());

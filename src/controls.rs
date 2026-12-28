@@ -19,6 +19,9 @@ pub const WM_SHOW_EXISTING: u32 = w::WM_APP + 50;
 pub const TIMER_AUTOSAVE: usize = 1;
 pub const TIMER_EXTERNAL_POLL: usize = 2;
 pub const TIMER_TOOLTIP: usize = 3;
+pub const TIMER_REMIND: usize = 4;
+/// 提醒检查间隔（毫秒）：最长延迟一秒触发
+pub const REMIND_TICK_MS: u32 = 1000;
 
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)

@@ -5,7 +5,7 @@ pub fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
-fn local_parts(ms: i64) -> Option<crate::winapi_glue::SYSTEMTIME> {
+pub fn local_parts(ms: i64) -> Option<crate::winapi_glue::SYSTEMTIME> {
     use crate::winapi_glue as w;
     if ms <= 0 {
         return None;

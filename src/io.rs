@@ -42,6 +42,10 @@ pub fn startup_log_path() -> PathBuf {
     data_dir().join("startup.log")
 }
 
+pub fn reminders_state_path() -> PathBuf {
+    data_dir().join("reminders.json")
+}
+
 pub fn ensure_dirs() -> std::io::Result<()> {
     std::fs::create_dir_all(notes_dir())?;
     std::fs::create_dir_all(trash_dir())?;

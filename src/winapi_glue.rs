@@ -1315,6 +1315,23 @@ unsafe extern "system" {
     ) -> BOOL;
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct FILETIME {
+    pub dwLowDateTime: u32,
+    pub dwHighDateTime: u32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub fn TzSpecificLocalTimeToSystemTime(
+        lpTimeZoneInformation: *mut c_void,
+        lpLocalTime: *const SYSTEMTIME,
+        lpUniversalTime: *mut SYSTEMTIME,
+    ) -> BOOL;
+    pub fn SystemTimeToFileTime(lpSystemTime: *const SYSTEMTIME, lpFileTime: *mut FILETIME) -> BOOL;
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     pub fn CallWindowProcW(
