@@ -228,6 +228,7 @@ fn fill_editor_from_state() {
             w::send_msg(ui().edit, w::EM_EMPTYUNDOBUFFER, 0, 0);
         }
     }
+    crate::outline::refresh_if_open();
 }
 
 fn list_select_open_index() {
@@ -757,6 +758,7 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
             w::KillTimer(hwnd, C::TIMER_TOOLTIP);
             w::KillTimer(hwnd, C::TIMER_REMIND);
             crate::sticker::destroy_if_any();
+            crate::outline::destroy_if_any();
             crate::quicknote::destroy_if_any();
             crate::remindui::destroy();
             w::PostQuitMessage(0);
@@ -2027,7 +2029,11 @@ fn preview_raw_body(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w:
             if let Some((line_idx, checked)) = draw::task_at_point(x, y) {
                 toggle_task_in_editor(line_idx, checked);
             } else if let Some(url) = draw::markdown_link_at(x, y) {
-                crate::util::open_in_browser(&url);
+                if let Some(target) = url.strip_prefix("wiki:") {
+                    follow_wiki_link(target);
+                } else {
+                    crate::util::open_in_browser(&url);
+                }
             }
             0
         }
@@ -2154,6 +2160,7 @@ fn on_command(hwnd: w::HWND, wp: w::WPARAM, lp: w::LPARAM) -> w::LRESULT {
             4012 => { show_shortcuts_help(hwnd); return 0; }
             4014 => { reminder_flow(hwnd); return 0; }
             4015 => { sticker_flow(hwnd); return 0; }
+            4016 => { crate::outline::toggle(hwnd); return 0; }
             4013 => { open_find_bar(hwnd); return 0; }
             4020 => { set_preview_mode(hwnd, 0); return 0; }
             4021 => { set_preview_mode(hwnd, 2); return 0; }
@@ -2306,6 +2313,7 @@ fn on_editor_changed(hwnd: w::HWND) {
     read_editor_to_state();
     app::with(|st| st.body_dirty = true);
     ui().sync_title();
+    crate::outline::refresh_if_open();
     let mode = app::peek(|st| st.preview_mode);
     if mode != 0 {
         unsafe { w::InvalidateRect(ui().preview, std::ptr::null(), 0); }
@@ -2619,6 +2627,7 @@ fn more_menu(hwnd: w::HWND) {
     let items = [
         (4001, "重命名便签 (F2)"),
         (4015, "桌面贴纸模式"),
+        (4016, "文档大纲 开/关 (Ctrl+Shift+O)"),
         (4014, "设置提醒…"),
         (4002, "历史版本恢复…"),
         (4013, "文内查找 (Ctrl+F)"),
@@ -2637,6 +2646,7 @@ fn more_menu(hwnd: w::HWND) {
     match cmd {
         4001 => rename_flow(hwnd),
         4015 => sticker_flow(hwnd),
+        4016 => crate::outline::toggle(hwnd),
         4014 => reminder_flow(hwnd),
         4002 => history_flow(hwnd),
         4013 => open_find_bar(hwnd),
@@ -2759,8 +2769,101 @@ pub fn open_note_from_sticker(file: &str) {
     }
 }
 
+/// 预览里点击 `[[目标笔记]]`：按标题（不区分大小写）在当前未删除便签里找到目标并跳过去。
+/// 找不到时只在状态栏提示，不改动当前便签与筛选。
+pub fn follow_wiki_link(target: &str) {
+    let target = target.trim();
+    if target.is_empty() {
+        return;
+    }
+    // 在全部未删除便签里找（含被当前筛选暂时隐藏的），不受搜索/标签筛选状态干扰；
+    // 找不到时再允许按标题子串匹配；标题完全相同优先于子串。
+    let found: Option<(String, String)> = app::peek(|st| {
+        let lower = target.to_lowercase();
+        let mut exact: Option<(String, String)> = None;
+        let mut partial: Option<(String, String)> = None;
+        for n in st.index.notes.iter().filter(|n| !n.deleted) {
+            let t = n.title.to_lowercase();
+            if t == lower {
+                exact = Some((n.file.clone(), n.title.clone()));
+                break;
+            }
+            if partial.is_none() && t.contains(&lower) {
+                partial = Some((n.file.clone(), n.title.clone()));
+            }
+        }
+        exact.or(partial)
+    });
+    let Some((file, title)) = found else {
+        ui().set_status(&format!("未找到标题包含「{target}」的便签"));
+        return;
+    };
+    // 跳转目标若被当前搜索/标签筛选或回收站视图挡住，先清掉筛选，否则列表里看不到它
+    let hidden = app::peek(|st| st.trash_view || !st.filter.trim().is_empty() || !st.selected_tags.is_empty());
+    if hidden {
+        app::with(|st| {
+            st.trash_view = false;
+            st.filter.clear();
+            st.selected_tags.clear();
+        });
+        clear_filter_keep_box(Some(String::new()));
+        ui().rebuild_list(true);
+        ui().rebuild_tags();
+    }
+    if switch_open_note(&file, false) {
+        ui().refresh_all();
+        ui().set_status(&format!("已跳转到 [[{title}]]"));
+    }
+}
+
+/// 大纲窗口点击条目：退出纯预览让编辑器可见，光标定位到标题行首并滚动到可见，焦点交还主窗口编辑器。
+pub fn outline_jump(line_idx: usize, level: u8, text: &str) {
+    unsafe {
+        if app::peek(|st| st.trash_view || st.open_file.is_none()) {
+            ui().set_status("大纲跳转：当前没有打开的便签");
+            return;
+        }
+        read_editor_to_state();
+        let body = app::peek(|st| st.body.clone());
+        let lf_lines: Vec<&str> = body.split('\n').collect();
+        let Some(line) = lf_lines.get(line_idx) else {
+            ui().set_status("大纲已过期，已刷新，请再点一次");
+            crate::outline::refresh_if_open();
+            return;
+        };
+        let cur = line.trim_start().trim_start_matches('#').trim();
+        if !cur.contains(text.split_whitespace().next().unwrap_or(text)) && !text.contains(cur) {
+            ui().set_status("正文已改动，大纲已刷新，请再点一次");
+            crate::outline::refresh_if_open();
+            return;
+        }
+        // 进入编辑视图（纯预览时显示编辑器）；分栏保持分栏
+        if app::peek(|st| st.preview_mode == 1) {
+            app::with(|st| st.preview_mode = 0);
+            ui().layout();
+        }
+        // 行首在 CRLF 文本里的 UTF-16 偏移
+        let mut off: usize = 0;
+        for l in lf_lines.iter().take(line_idx) {
+            off += l.encode_utf16().count() + 2;
+        }
+        let edit = ui().edit;
+        let main = ui().hwnd;
+        if w::IsIconic(main) != 0 {
+            w::ShowWindow(main, w::SW_RESTORE);
+        }
+        w::ShowWindow(main, w::SW_SHOW);
+        w::SetForegroundWindow(main);
+        w::SetFocus(edit);
+        w::send_msg(edit, w::EM_SETSEL, off, off as isize);
+        w::send_msg(edit, w::EM_SCROLLCARET, 0, 0);
+        w::InvalidateRect(main, std::ptr::null(), 0);
+        ui().set_status(&format!("已跳转到 H{level}「{text}」（第 {} 行）", line_idx + 1));
+    }
+}
+
 pub fn show_shortcuts_help(hwnd: w::HWND) {
-    let help = "便签快捷键一览\n\n全局热键（任何软件界面都可用，可在「偏好设置」里改成别的组合；被占用时启动日志会点名）：\n  Ctrl + Alt + N   全局新建 Markdown 便签\n  Ctrl + Alt + B   唤醒并显示主窗口\n\n窗口内快捷键：\n  Ctrl + N         新建 Markdown 便签\n  Ctrl + S         立即保存\n  Ctrl + F         文内查找（Enter 下一个 / Shift+Enter 上一个 / Esc 关闭）\n  Ctrl + Shift + F 跨笔记搜索（聚焦左侧搜索框）\n  Ctrl + E         编辑 / 预览 切换\n  Ctrl + Shift + E 左右分栏（编辑 + 预览）\n  Ctrl + Shift + T 窗口置顶 开关\n  Ctrl + Shift + P 把当前便签打开为桌面贴纸（无边框置顶小窗，Esc 或 ✕ 收起，Ctrl+S 立即保存）\n  Ctrl + Backspace 删除光标前一个词\n  Tab              插入 4 空格缩进\n  F2               重命名当前便签\n  F1               打开本快捷键说明\n  Esc              先收起查找条；否则退出预览 / 清除标签与搜索筛选\n\n列表中：↑↓ 切换便签，Enter 编辑，Delete 移入回收站。\n标签面板：支持同时选中多个标签，右上角可切换「全部满足 / 任一满足」。\nMarkdown 预览：蓝色下划线链接可直接点击在浏览器打开。\n\n提醒：在便签正文里单独写一行「@提醒 时间 说明」，或在「更多」/ 右键菜单选「设置提醒…」。\n  例：@提醒 +30m 喝水（首次输入起计时，只响一次）\n      @提醒 09:30 站会（下一次到这个钟点，只响一次）\n      @提醒 每天 09:00 晨会（每天重复）\n      @提醒 2026-12-29 14:30 交周报（指定日期时刻）\n  到点后屏幕右下角弹出提醒卡（不抢焦点），可「打开便签」「稍后 5 分钟」或「知道了」；\n  一次性提醒触发后该行自动从正文移除，每日提醒保留并在第二天同一时刻再次提醒。";
+    let help = "便签快捷键一览\n\n全局热键（任何软件界面都可用，可在「偏好设置」里改成别的组合；被占用时启动日志会点名）：\n  Ctrl + Alt + N   全局新建 Markdown 便签\n  Ctrl + Alt + B   唤醒并显示主窗口\n\n窗口内快捷键：\n  Ctrl + N         新建 Markdown 便签\n  Ctrl + S         立即保存\n  Ctrl + F         文内查找（Enter 下一个 / Shift+Enter 上一个 / Esc 关闭）\n  Ctrl + Shift + F 跨笔记搜索（聚焦左侧搜索框）\n  Ctrl + E         编辑 / 预览 切换\n  Ctrl + Shift + E 左右分栏（编辑 + 预览）\n  Ctrl + Shift + T 窗口置顶 开关\n  Ctrl + Shift + P 把当前便签打开为桌面贴纸（无边框置顶小窗，Esc 或 ✕ 收起，Ctrl+S 立即保存）\n  Ctrl + Shift + O 打开/收起文档大纲（列出当前便签的 H1/H2 标题，点击条目跳转）\n  Ctrl + Backspace 删除光标前一个词\n  Tab              插入 4 空格缩进\n  F2               重命名当前便签\n  F1               打开本快捷键说明\n  Esc              先收起查找条；否则退出预览 / 清除标签与搜索筛选\n\n列表中：↑↓ 切换便签，Enter 编辑，Delete 移入回收站。\n标签面板：支持同时选中多个标签，右上角可切换「全部满足 / 任一满足」。\nMarkdown 预览：蓝色下划线链接可直接点击在浏览器打开；[[笔记标题]] 蓝色双链点击后在应用内跳转到标题匹配的便签（不区分大小写，全等优先，其次子串；回收站里的不算）。\n\n提醒：在便签正文里单独写一行「@提醒 时间 说明」，或在「更多」/ 右键菜单选「设置提醒…」。\n  例：@提醒 +30m 喝水（首次输入起计时，只响一次）\n      @提醒 09:30 站会（下一次到这个钟点，只响一次）\n      @提醒 每天 09:00 晨会（每天重复）\n      @提醒 2026-12-29 14:30 交周报（指定日期时刻）\n  到点后屏幕右下角弹出提醒卡（不抢焦点），可「打开便签」「稍后 5 分钟」或「知道了」；\n  一次性提醒触发后该行自动从正文移除，每日提醒保留并在第二天同一时刻再次提醒。";
     msgbox_info_w(hwnd, "快捷键与使用说明", help);
 }
 
@@ -4159,6 +4262,7 @@ fn pretranslate_main_shortcut(msg: &w::MSG) -> bool {
             0x45 if ctrl => { cycle_preview(main_h); true }
             0x54 if ctrl && shift => { toggle_window_topmost(); true }
             0x50 if ctrl && shift => { sticker_flow(main_h); true }
+            0x4F if ctrl && shift => { crate::outline::toggle(main_h); true }
             w::VK_F2 if !ctrl => { rename_flow(main_h); true }
             w::VK_F1 => { show_shortcuts_help(main_h); true }
             w::VK_ESCAPE if find_bar_visible() => {

@@ -1174,6 +1174,14 @@ fn draw_inline_lines(
                     items.push(ChStyle { ch, font: C::font_ui(), color: C::c_accent(), bg: false, underline: true, strike: false, url: Some(url.clone()) });
                 }
             }
+            Span::WikiLink(target) => {
+                // 以 wiki: 前缀标记内链，点击时由预览窗口交给便签跳转逻辑而不是浏览器
+                let disp = format!("[[{target}]]");
+                let url = format!("wiki:{target}");
+                for ch in disp.chars() {
+                    items.push(ChStyle { ch, font: C::font_ui(), color: C::c_accent_dark(), bg: false, underline: true, strike: false, url: Some(url.clone()) });
+                }
+            }
         }
     }
 

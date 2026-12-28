@@ -10,6 +10,8 @@ pub enum Span {
     Strike(String),
     Code(String),
     Link(String, String), // 显示文字, URL
+    /// [[目标笔记]]：笔记内链，点击在应用内跳转到同名便签
+    WikiLink(String),
 }
 
 #[derive(Clone, Debug)]
@@ -472,6 +474,31 @@ fn inline(s: &str) -> Vec<Span> {
             continue;
         }
         if c == '[' {
+            // [[笔记标题]] 双链：整体作为一个 WikiLink span，供预览点击跳转
+            if i + 1 < n && chars[i + 1] == '[' {
+                let mut j = i + 2;
+                let mut found = None;
+                while j + 1 < n {
+                    if chars[j] == ']' && chars[j + 1] == ']' {
+                        found = Some(j);
+                        break;
+                    }
+                    if chars[j] == '[' || chars[j] == '\n' {
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(close) = found {
+                    let inner: String = chars[i + 2..close].iter().collect();
+                    let target = inner.trim().to_string();
+                    if !target.is_empty() {
+                        push_plain!();
+                        out.push(Span::WikiLink(target));
+                        i = close + 2;
+                        continue;
+                    }
+                }
+            }
             // 找匹配的 ]（不嵌套超过一层）
             if let Some(close_b) = find_seq(i + 1, &[']']) {
                 if close_b + 1 < n && chars[close_b + 1] == '(' {

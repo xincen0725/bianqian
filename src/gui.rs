@@ -73,6 +73,7 @@ impl MainUi {
         crate::quicknote::register_class(hinst);
         crate::remindui::register_class(hinst);
         crate::sticker::register_class(hinst);
+        crate::outline::register_class(hinst);
 
         let (wx, wy, ww, wh) = crate::app::with(|st| {
             crate::wndproc::sanitize_window_pos(st.prefs.win_x, st.prefs.win_y, st.prefs.win_w, st.prefs.win_h)

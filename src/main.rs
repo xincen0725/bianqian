@@ -9,6 +9,7 @@ mod draw;
 mod gui;
 mod io;
 mod mdview;
+mod outline;
 mod quicknote;
 mod remind;
 mod remindui;
