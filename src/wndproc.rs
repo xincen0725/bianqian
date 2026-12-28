@@ -23,6 +23,9 @@ static SUPPRESS_SEARCH_CHANGE: AtomicBool = AtomicBool::new(false);
 static IS_QUITTING: AtomicBool = AtomicBool::new(false);
 static TIP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TIP_ANCHOR_X: AtomicI32 = AtomicI32::new(0);
+/// 标签面板上沿（标签头部顶部 6 逻辑像素的抓取带）拖拽调高；0 = 没拖，2 = 正在拖标签抽屉
+static DRAG_KIND: AtomicI32 = AtomicI32::new(0);
+static DRAG_ACCUM: AtomicI32 = AtomicI32::new(0);
 
 thread_local! {
     static LIST_SCROLL: Cell<i32> = const { Cell::new(0) };
@@ -505,6 +508,21 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
                 w::InvalidateRect(hwnd, std::ptr::null(), 0);
                 return 0;
             }
+            if DRAG_KIND.load(Ordering::Relaxed) == 2 {
+                // 向上拖变大（y 变小），向下拖变小；布局把 tag_h 夹在 [76, 窗高/3]
+                let dy = y - DRAG_ACCUM.load(Ordering::Relaxed);
+                if dy != 0 {
+                    let before = app::with(|st| st.prefs.tag_h);
+                    let after = (before - dy).clamp(crate::gui::dpi_scale(76), (w::client_rect(hwnd).h() / 3).max(crate::gui::dpi_scale(140)));
+                    if after != before {
+                        app::with(|st| st.prefs.tag_h = after);
+                        ui().layout();
+                        w::InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    DRAG_ACCUM.store(y, Ordering::Relaxed);
+                }
+                return 0;
+            }
             if IS_DRAGGING_SPLIT_PREVIEW.load(Ordering::Relaxed) {
                 let list_w = app::with(|st| st.prefs.list_w);
                 let total = (w::client_rect(hwnd).w() - list_w - 4).max(200);
@@ -581,6 +599,15 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
             if IS_DRAGGING_SPLIT.load(Ordering::Relaxed) || IS_DRAGGING_SPLIT_PREVIEW.load(Ordering::Relaxed) {
                 IS_DRAGGING_SPLIT.store(false, Ordering::Relaxed);
                 IS_DRAGGING_SPLIT_PREVIEW.store(false, Ordering::Relaxed);
+                DRAG_KIND.store(0, Ordering::Relaxed);
+                w::ReleaseCapture();
+                app::with(|st| st.save_prefs());
+                w::InvalidateRect(hwnd, std::ptr::null(), 0);
+                return 0;
+            }
+            if DRAG_KIND.load(Ordering::Relaxed) == 2 {
+                // 松开：落盘 prefs.tag_h；若这次按下后没有移动过（只是点了一下标签面板附近空白），不改高度
+                DRAG_KIND.store(0, Ordering::Relaxed);
                 w::ReleaseCapture();
                 app::with(|st| st.save_prefs());
                 w::InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -608,6 +635,7 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
             TOOLBAR_PRESSED.store(-1, Ordering::Relaxed);
             IS_DRAGGING_SPLIT.store(false, Ordering::Relaxed);
             IS_DRAGGING_SPLIT_PREVIEW.store(false, Ordering::Relaxed);
+            DRAG_KIND.store(0, Ordering::Relaxed);
             return 0;
         }
         w::WM_SETCURSOR => {
@@ -745,6 +773,7 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
                 // 隐藏到托盘前先尝试保存；失败时不要藏起来，让用户看到未保存状态
                 if fallible_commit_current() {
                     w::ShowWindow(hwnd, w::SW_HIDE);
+                    crate::outline::hide_with_main();
                 }
                 return 0;
             }
@@ -1662,10 +1691,6 @@ fn card_index_at_point(_hwnd: w::HWND, x: i32, y: i32) -> i32 {
     -1
 }
 
-thread_local! {
-    static CARD_H_FOR_TEST: std::cell::Cell<i32> = const { std::cell::Cell::new(88) };
-}
-
 // ---------------------------------------------------------------
 // 标签抽屉 / 文档栏 / 预览面板窗口过程
 // ---------------------------------------------------------------
@@ -1743,6 +1768,41 @@ fn tags_raw_body(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w::LR
     unsafe {
     match msg {
         w::WM_ERASEBKGND => 1,
+        w::WM_SETCURSOR => {
+            // 只有面板最顶上 6 逻辑像素是「调高」抓取带；其余位置保持箭头/正文区域自己的行为
+            let mut pt: w::POINT = std::mem::zeroed();
+            w::GetCursorPos(&mut pt);
+            w::ScreenToClient(hwnd, &mut pt);
+            let collapsed = app::peek(|st| st.prefs.tags_collapsed);
+            if !collapsed && pt.y >= 0 && pt.y <= crate::gui::dpi_scale(6) {
+                w::SetCursor(w::LoadCursorW(std::ptr::null_mut(), w::IDC_SIZENS as *const u16));
+                return 1;
+            }
+            return w::DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        w::WM_LBUTTONDOWN => {
+            let x = (lp & 0xFFFF) as i16 as i32;
+            let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
+            let collapsed = app::peek(|st| st.prefs.tags_collapsed);
+            if !collapsed && y >= 0 && y <= crate::gui::dpi_scale(6) && x >= 0 {
+                // 标签抽屉与列表的分隔带：按住向上拖 = 抽屉变高，松手写回 prefs.tag_h
+                let mut sp = w::POINT { x: 0, y: 0 };
+                w::ClientToScreen(hwnd, &mut sp);
+                let mut main_pt = w::POINT { x: sp.x + x, y: sp.y + y };
+                let main = crate::gui::ui().hwnd;
+                if w::ScreenToClient(main, &mut main_pt) != 0 {
+                    DRAG_ACCUM.store(main_pt.y, Ordering::Relaxed);
+                    DRAG_KIND.store(2, Ordering::Relaxed);
+                    w::SetCapture(main);
+                    w::SetCursor(w::LoadCursorW(std::ptr::null_mut(), w::IDC_SIZENS as *const u16));
+                    return 0;
+                }
+            }
+            return w::DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        w::WM_CAPTURECHANGED | w::WM_CANCELMODE => {
+            return w::DefWindowProcW(hwnd, msg, wp, lp);
+        }
         w::WM_PAINT => {
             let mut ps: w::PAINTSTRUCT = std::mem::zeroed();
             let hdc = w::BeginPaint(hwnd, &mut ps);
@@ -2424,6 +2484,7 @@ fn resync_editor_preserving_caret() {
         fill_editor_from_state();
         w::send_msg(edit, w::EM_SETSEL, ns, ne as isize);
         w::send_msg(edit, w::EM_SCROLLCARET, 0, 0);
+        crate::outline::refresh_if_open();
     }
 }
 
@@ -4198,6 +4259,7 @@ pub fn show_main(hwnd: w::HWND) {
             w::ShowWindow(hwnd, w::SW_RESTORE);
         }
         w::ShowWindow(hwnd, w::SW_SHOW);
+        crate::outline::restore_with_main();
         w::SetForegroundWindow(hwnd);
         w::SetFocus(ui().edit);
     }

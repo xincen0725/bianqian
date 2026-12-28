@@ -12,6 +12,8 @@ thread_local! {
     static OUTLINE_HWND: Cell<w::HWND> = const { Cell::new(std::ptr::null_mut()) };
     static OUTLINE_LIST: Cell<w::HWND> = const { Cell::new(std::ptr::null_mut()) };
     static HEADINGS: RefCell<Vec<(usize, u8, String)>> = const { RefCell::new(Vec::new()) };
+    /// 主窗口因「关闭到托盘」隐藏时，大纲窗口随它一起隐藏；唤醒主窗口时恢复显示
+    static HIDDEN_WITH_MAIN: Cell<bool> = const { Cell::new(false) };
 }
 
 fn sc(v: i32) -> i32 {
@@ -165,6 +167,35 @@ pub fn toggle(main: w::HWND) {
         } else {
             format!("文档大纲已打开：共 {n} 个 H1/H2 标题，点击条目跳转")
         });
+    }
+}
+
+/// 主窗口隐藏到托盘时调用：大纲若开着，一并隐藏并记住，等主窗口被唤醒时恢复。
+pub fn hide_with_main() {
+    unsafe {
+        let cur = OUTLINE_HWND.with(|h| h.get());
+        if !cur.is_null() && w::IsWindow(cur) != 0 && w::IsWindowVisible(cur) != 0 {
+            HIDDEN_WITH_MAIN.with(|f| f.set(true));
+            w::ShowWindow(cur, w::SW_HIDE);
+        }
+    }
+}
+
+/// 主窗口被唤醒（托盘 / 全局热键 / 再次启动）时调用：把 hide_with_main 隐藏的大纲恢复出来。
+pub fn restore_with_main() {
+    unsafe {
+        if !HIDDEN_WITH_MAIN.with(|f| f.get()) {
+            return;
+        }
+        HIDDEN_WITH_MAIN.with(|f| f.set(false));
+        let cur = OUTLINE_HWND.with(|h| h.get());
+        if !cur.is_null() && w::IsWindow(cur) != 0 {
+            let main = crate::gui::global_hwnd().unwrap_or(std::ptr::null_mut());
+            let (x, y, w_px, h_px) = outline_pos_size(main);
+            w::SetWindowPos(cur, std::ptr::null_mut(), x, y, w_px, h_px, w::SWP_NOZORDER | w::SWP_NOACTIVATE);
+            w::ShowWindow(cur, w::SW_SHOWNOACTIVATE);
+            refresh();
+        }
     }
 }
 

@@ -1165,6 +1165,7 @@ pub const MB_DEFBUTTON2: UINT = 0x00000100;
 pub const BS_DEFPUSHBUTTON: UINT = 0x00000001;
 pub const IDC_SIZEWE: usize = 32644;
 pub const IDC_HAND: usize = 32649;
+pub const IDC_SIZENS: usize = 32645;
 pub const EM_EMPTYUNDOBUFFER: UINT = 0x045B;
 pub const IDOK: WPARAM = 1;
 pub const IDCANCEL: WPARAM = 2;

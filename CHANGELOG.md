@@ -1,5 +1,18 @@
 # 更新记录
 
+## v0.2.7（全量审查修复：标签抽屉可调高 + 大纲随托盘同步 + 死代码清理）
+
+### 新功能 / 修复
+- **标签抽屉高度可拖拽**：`prefs.tag_h` 此前只读不写（默认 186 永远不变）。现在标签面板最上沿 6 逻辑像素是抓取带：`WM_SETCURSOR` 在抓取带显示 `IDC_SIZENS` 上下箭头；`WM_LBUTTONDOWN` 在抓取带（未折叠时）由主窗口 `SetCapture` 接管，`WM_MOUSEMOVE` 按位移实时改 `prefs.tag_h` 并重新布局（向上拖变高），`WM_LBUTTONUP` 落盘 `prefs.json`；范围夹在 `[76, 主窗客户高/3]`（下限同原布局夹取）；只点不拖不改高度；`WM_CAPTURECHANGED` / `WM_CANCELMODE` 复位拖拽状态（对应 `DRAG_KIND`、`DRAG_ACCUM`），不残留鼠标捕获。折叠状态下抓取带不生效，点头部其它位置仍可折叠/展开
+- **大纲窗口随主窗口托盘隐藏/唤醒**：主窗口「关闭到托盘」时不再把大纲窗单独留在桌面上（`outline::hide_with_main` 记住是否随主窗口隐藏，`show_main` 里 `outline::restore_with_main` 恢复并重新定位到主窗右侧）；用户手动关掉的大纲不会被唤醒时强行弹出；托盘/全局热键/重复启动等所有 `show_main` 路径统一生效
+- **大纲刷新补全**：编辑器文本变更（`EN_CHANGE`）、`fill_editor_from_state`、`resync_editor_preserving_caret`（贴纸回写/主窗口回写同一条便签）都会刷新大纲
+- **死代码清理**：删除 `wndproc.rs` 从未使用的 `CARD_H_FOR_TEST` 线程局部变量与 `draw.rs` `draw_card_list` 里定义后 `let _ = rel_rect_adj;` 丢弃的闭包（P3 审查项）
+
+### 验证
+- `verify_tag_resize.py` 27/27：初始高度、向上/向下拖实时变高与 prefs 落盘、重启保持、夹取上限 `客户高/3` 与下限 76、只点不拖不改高度、头部 y=14 仍可折叠/展开、折叠时抓取带不启动拖拽、松手后列表点击仍正常且无捕获残留
+- `verify_review_fixes.py` 19/19：`WM_CAPTURECHANGED` / `WM_CANCELMODE` 后拖拽状态复位（继续移动鼠标不再改高度）、隐藏到托盘时大纲一并隐藏、`WM_HOTKEY HK_SHOW_MAIN` 唤醒后大纲恢复、用户手动收起的大纲不自动弹出、正文输入两个 H2 大纲实时多出两项
+- 真实像素抓图（`PrintWindow`，256 色以内逐像素ASCII核对）确认新窗口实际绘制正确：贴纸标题条左侧标题文字、右侧「↩」「✕」两枚符号按钮（GDI 字体链接回退字形，均有可见笔画）、右下角两行改大小抓手；大纲窗口标题栏、LISTBOX 列表文字与选中高亮带
+
 ## v0.2.6（文档大纲 + [[双链]]）
 
 ### 新功能

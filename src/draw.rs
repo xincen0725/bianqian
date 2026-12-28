@@ -447,14 +447,6 @@ pub fn draw_card_list(hdc: w::HDC, client_rc: &w::RECT, selected_idx: i32, hover
         draw_empty_state(hdc, client_rc);
         return;
     }
-    // 列表横向滚动偏移同步在 card_item_rect 的 top 计算内，注意 card_item_rect 用的是 client_rc.h() 判断可见性 -> 传高度时换算为相对顶部偏移
-    let rel_rect_adj = |mut r: w::RECT| {
-        r.top -= client_rc.top;
-        r.bottom -= client_rc.top;
-        r
-    };
-    let _ = rel_rect_adj;
-
     let has_open_note = app::with(|st| st.open_file.is_some() && !st.trash_view);
     for idx in 0..count {
         let mut rc = card_item_rect(idx, client_rc.w(), scroll_y);
