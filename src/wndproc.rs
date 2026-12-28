@@ -282,6 +282,10 @@ fn fallible_commit_current() -> bool {
     read_editor_to_state();
     let ok = app::with(|st| st.prepare_switch().is_ok());
     if ok {
+        // 主窗口保存了正文：同一条便签若开在桌面贴纸上，让贴纸同步到最新内容
+        if let Some(of) = app::peek(|st| if st.trash_view { None } else { st.open_file.clone() }) {
+            crate::sticker::sync_from_state(&of);
+        }
         draw::rebuild_card_cache();
         list_select_open_index();
         unsafe {
@@ -752,6 +756,7 @@ fn main_wndproc_inner(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> 
             w::KillTimer(hwnd, C::TIMER_EXTERNAL_POLL);
             w::KillTimer(hwnd, C::TIMER_TOOLTIP);
             w::KillTimer(hwnd, C::TIMER_REMIND);
+            crate::sticker::destroy_if_any();
             crate::quicknote::destroy_if_any();
             crate::remindui::destroy();
             w::PostQuitMessage(0);
@@ -2101,6 +2106,16 @@ fn on_command(hwnd: w::HWND, wp: w::WPARAM, lp: w::LPARAM) -> w::LRESULT {
             ui().redraw_all();
             return 0;
         }
+        if id == 9102 {
+            // 贴纸关闭后：主窗口若开着同一条便签，把标签/列表/标题栏刷新成贴纸保存后的最新状态
+            if let Some(of) = app::peek(|st| if st.trash_view { None } else { st.open_file.clone() }) {
+                crate::sticker::sync_from_state(&of);
+            }
+            ui().rebuild_list(true);
+            ui().rebuild_tags();
+            unsafe { w::InvalidateRect(ui().hwnd, std::ptr::null(), 0); }
+            return 0;
+        }
         match id {
             1001 => { new_note(hwnd, "md"); return 0; }
             1002 => { new_note(hwnd, "txt"); return 0; }
@@ -2138,6 +2153,7 @@ fn on_command(hwnd: w::HWND, wp: w::WPARAM, lp: w::LPARAM) -> w::LRESULT {
             4011 => { open_settings_dialog(hwnd); return 0; }
             4012 => { show_shortcuts_help(hwnd); return 0; }
             4014 => { reminder_flow(hwnd); return 0; }
+            4015 => { sticker_flow(hwnd); return 0; }
             4013 => { open_find_bar(hwnd); return 0; }
             4020 => { set_preview_mode(hwnd, 0); return 0; }
             4021 => { set_preview_mode(hwnd, 2); return 0; }
@@ -2158,6 +2174,7 @@ fn on_command(hwnd: w::HWND, wp: w::WPARAM, lp: w::LPARAM) -> w::LRESULT {
             5201 => { clear_tags_for_open(); return 0; }
             5202 => { export_single_flow(hwnd); return 0; }
             5203 => { delete_open(hwnd); return 0; }
+            5205 => { sticker_flow(hwnd); return 0; }
             c if (5100..=5105).contains(&c) => {
                 if let Some(f) = selected_file_or_open() {
                     app::with(|st| st.set_color_for_file(&f, (c - 5100) as i32));
@@ -2601,6 +2618,7 @@ fn more_menu(hwnd: w::HWND) {
     let idx = draw::current_toolbar_rects().len().saturating_sub(1);
     let items = [
         (4001, "重命名便签 (F2)"),
+        (4015, "桌面贴纸模式"),
         (4014, "设置提醒…"),
         (4002, "历史版本恢复…"),
         (4013, "文内查找 (Ctrl+F)"),
@@ -2618,6 +2636,7 @@ fn more_menu(hwnd: w::HWND) {
     let cmd = popup_toolbar_menu(hwnd, idx, &items, None);
     match cmd {
         4001 => rename_flow(hwnd),
+        4015 => sticker_flow(hwnd),
         4014 => reminder_flow(hwnd),
         4002 => history_flow(hwnd),
         4013 => open_find_bar(hwnd),
@@ -2642,8 +2661,106 @@ fn more_menu(hwnd: w::HWND) {
     }
 }
 
+/// 贴纸模式：把当前便签钉成桌面置顶小窗（命令 4015 / 列表右键 5205）。
+fn sticker_flow(_hwnd: w::HWND) {
+    if app::peek(|st| st.trash_view) {
+        ui().set_status("回收站里的便签不能开桌面贴纸");
+        return;
+    }
+    let Some(file) = selected_file_or_open() else {
+        ui().set_status("请先选择一条便签");
+        return;
+    };
+    match crate::sticker::open(&file) {
+        Ok(()) => ui().set_status("已打开桌面贴纸：拖标题条移动，右下角改大小，Esc 或 ✕ 收起，↩ 回主窗口"),
+        Err(e) => ui().set_status(&format!("打开桌面贴纸失败：{e}")),
+    }
+}
+
+/// 打开贴纸前：把主窗口编辑器最新内容提交到磁盘，返回是否成功。
+pub fn commit_main_for_sticker() -> bool {
+    read_editor_to_state();
+    app::with(|st| st.prepare_switch().is_ok())
+}
+
+/// 提交后刷新主窗口列表、标签与文档栏（贴纸窗口接管编辑时主窗口可能处于隐藏状态，只刷新数据缓存）。
+pub fn refresh_after_editor_commit(_main: w::HWND) {
+    // 主窗口刚提交的正文同步给贴纸（贴纸有未保存输入时由用户自己的下一次保存决定归属）
+    if let Some(of) = app::peek(|st| if st.trash_view { None } else { st.open_file.clone() }) {
+        crate::sticker::sync_from_state(&of);
+    }
+    draw::rebuild_card_cache();
+    list_select_open_index();
+    unsafe {
+        if !ui().list.is_null() {
+            w::InvalidateRect(ui().list, std::ptr::null(), 0);
+        }
+        if !ui().tags.is_null() {
+            w::InvalidateRect(ui().tags, std::ptr::null(), 0);
+        }
+        if !ui().docbar.is_null() {
+            w::InvalidateRect(ui().docbar, std::ptr::null(), 0);
+        }
+        if !ui().preview.is_null() {
+            w::InvalidateRect(ui().preview, std::ptr::null(), 0);
+        }
+        w::InvalidateRect(ui().hwnd, std::ptr::null(), 0);
+    }
+    ui().sync_title();
+}
+
+/// 贴纸保存后：若主窗口当前打开的正是这条便签，把编辑器文本同步为最新正文（保留光标位置）。
+pub fn sync_main_after_sticker(_main: w::HWND, file: &str) {
+    let same_open = app::peek(|st| !st.trash_view && st.open_file.as_deref() == Some(file));
+    if same_open {
+        resync_editor_preserving_caret();
+    }
+    ui().rebuild_list(true);
+    ui().rebuild_tags();
+    unsafe {
+        if !ui().docbar.is_null() {
+            w::InvalidateRect(ui().docbar, std::ptr::null(), 0);
+        }
+        if !ui().preview.is_null() {
+            w::InvalidateRect(ui().preview, std::ptr::null(), 0);
+        }
+        w::InvalidateRect(ui().hwnd, std::ptr::null(), 0);
+    }
+    ui().sync_title();
+}
+
+/// 贴纸标题条「↩」或双击：回到主窗口编辑这条便签。
+pub fn open_note_from_sticker(file: &str) {
+    let Some(h) = crate::gui::global_hwnd() else { return };
+    unsafe {
+        if w::IsIconic(h) != 0 {
+            w::ShowWindow(h, w::SW_RESTORE);
+        }
+        w::ShowWindow(h, w::SW_SHOW);
+        w::SetForegroundWindow(h);
+    }
+    if !fallible_commit_current() {
+        return;
+    }
+    let need_unfilter = app::peek(|st| st.trash_view || !st.filter.trim().is_empty() || !st.selected_tags.is_empty());
+    if need_unfilter {
+        app::with(|st| {
+            st.trash_view = false;
+            st.filter.clear();
+            st.selected_tags.clear();
+        });
+        clear_filter_keep_box(Some(String::new()));
+    }
+    ui().rebuild_list(true);
+    ui().rebuild_tags();
+    if switch_open_note(file, true) {
+        ui().refresh_all();
+        ui().set_status("已从桌面贴纸返回主窗口编辑");
+    }
+}
+
 pub fn show_shortcuts_help(hwnd: w::HWND) {
-    let help = "便签快捷键一览\n\n全局热键（任何软件界面都可用，可在「偏好设置」里改成别的组合；被占用时启动日志会点名）：\n  Ctrl + Alt + N   全局新建 Markdown 便签\n  Ctrl + Alt + B   唤醒并显示主窗口\n\n窗口内快捷键：\n  Ctrl + N         新建 Markdown 便签\n  Ctrl + S         立即保存\n  Ctrl + F         文内查找（Enter 下一个 / Shift+Enter 上一个 / Esc 关闭）\n  Ctrl + Shift + F 跨笔记搜索（聚焦左侧搜索框）\n  Ctrl + E         编辑 / 预览 切换\n  Ctrl + Shift + E 左右分栏（编辑 + 预览）\n  Ctrl + Shift + T 窗口置顶 开关\n  Ctrl + Backspace 删除光标前一个词\n  Tab              插入 4 空格缩进\n  F2               重命名当前便签\n  F1               打开本快捷键说明\n  Esc              先收起查找条；否则退出预览 / 清除标签与搜索筛选\n\n列表中：↑↓ 切换便签，Enter 编辑，Delete 移入回收站。\n标签面板：支持同时选中多个标签，右上角可切换「全部满足 / 任一满足」。\nMarkdown 预览：蓝色下划线链接可直接点击在浏览器打开。\n\n提醒：在便签正文里单独写一行「@提醒 时间 说明」，或在「更多」/ 右键菜单选「设置提醒…」。\n  例：@提醒 +30m 喝水（首次输入起计时，只响一次）\n      @提醒 09:30 站会（下一次到这个钟点，只响一次）\n      @提醒 每天 09:00 晨会（每天重复）\n      @提醒 2026-12-29 14:30 交周报（指定日期时刻）\n  到点后屏幕右下角弹出提醒卡（不抢焦点），可「打开便签」「稍后 5 分钟」或「知道了」；\n  一次性提醒触发后该行自动从正文移除，每日提醒保留并在第二天同一时刻再次提醒。";
+    let help = "便签快捷键一览\n\n全局热键（任何软件界面都可用，可在「偏好设置」里改成别的组合；被占用时启动日志会点名）：\n  Ctrl + Alt + N   全局新建 Markdown 便签\n  Ctrl + Alt + B   唤醒并显示主窗口\n\n窗口内快捷键：\n  Ctrl + N         新建 Markdown 便签\n  Ctrl + S         立即保存\n  Ctrl + F         文内查找（Enter 下一个 / Shift+Enter 上一个 / Esc 关闭）\n  Ctrl + Shift + F 跨笔记搜索（聚焦左侧搜索框）\n  Ctrl + E         编辑 / 预览 切换\n  Ctrl + Shift + E 左右分栏（编辑 + 预览）\n  Ctrl + Shift + T 窗口置顶 开关\n  Ctrl + Shift + P 把当前便签打开为桌面贴纸（无边框置顶小窗，Esc 或 ✕ 收起，Ctrl+S 立即保存）\n  Ctrl + Backspace 删除光标前一个词\n  Tab              插入 4 空格缩进\n  F2               重命名当前便签\n  F1               打开本快捷键说明\n  Esc              先收起查找条；否则退出预览 / 清除标签与搜索筛选\n\n列表中：↑↓ 切换便签，Enter 编辑，Delete 移入回收站。\n标签面板：支持同时选中多个标签，右上角可切换「全部满足 / 任一满足」。\nMarkdown 预览：蓝色下划线链接可直接点击在浏览器打开。\n\n提醒：在便签正文里单独写一行「@提醒 时间 说明」，或在「更多」/ 右键菜单选「设置提醒…」。\n  例：@提醒 +30m 喝水（首次输入起计时，只响一次）\n      @提醒 09:30 站会（下一次到这个钟点，只响一次）\n      @提醒 每天 09:00 晨会（每天重复）\n      @提醒 2026-12-29 14:30 交周报（指定日期时刻）\n  到点后屏幕右下角弹出提醒卡（不抢焦点），可「打开便签」「稍后 5 分钟」或「知道了」；\n  一次性提醒触发后该行自动从正文移除，每日提醒保留并在第二天同一时刻再次提醒。";
     msgbox_info_w(hwnd, "快捷键与使用说明", help);
 }
 
@@ -2674,6 +2791,7 @@ fn list_context_menu(hwnd: w::HWND) {
             add(5106, "无色", cur_color < 0);
             w::AppendMenuW(menu, w::MF_SEPARATOR, 0, std::ptr::null());
             add(5204, "设置提醒…", false);
+            add(5205, "桌面贴纸模式", false);
             w::AppendMenuW(menu, w::MF_SEPARATOR, 0, std::ptr::null());
             add(5201, "清空此便签的全部标签", false);
             add(5202, "导出为 md/txt…", false);
@@ -2706,6 +2824,7 @@ fn list_context_menu(hwnd: w::HWND) {
             5202 => export_single_flow(hwnd),
             5203 => delete_open(hwnd),
             5204 => reminder_flow(hwnd),
+            5205 => sticker_flow(hwnd),
             _ => {}
         }
     }
@@ -2875,6 +2994,7 @@ fn delete_open(hwnd: w::HWND) {
             ui().layout();
             ui().sync_title();
         }
+        crate::sticker::close_if_showing(&file);
         ui().rebuild_tags();
         ui().rebuild_list(false);
         ui().set_status("已移入回收站（可在「更多 → 回收站」恢复）");
@@ -4038,6 +4158,7 @@ fn pretranslate_main_shortcut(msg: &w::MSG) -> bool {
             }
             0x45 if ctrl => { cycle_preview(main_h); true }
             0x54 if ctrl && shift => { toggle_window_topmost(); true }
+            0x50 if ctrl && shift => { sticker_flow(main_h); true }
             w::VK_F2 if !ctrl => { rename_flow(main_h); true }
             w::VK_F1 => { show_shortcuts_help(main_h); true }
             w::VK_ESCAPE if find_bar_visible() => {

@@ -87,6 +87,8 @@ pub struct State {
     last_written_body: String,
     /// 提醒锚点（相对时间首次登记的毫秒时间），跨重启保持
     pub reminders: crate::remind::ReminderState,
+    /// 桌面贴纸编辑区自上次保存以来是否有用户输入（由 sticker 模块在保存前写入）
+    pub sticker_dirty: bool,
 }
 
 impl State {
@@ -117,6 +119,7 @@ impl State {
             disk_sig: None,
             last_written_body: String::new(),
             reminders: crate::remind::ReminderState::load(),
+            sticker_dirty: false,
         };
         s.rebuild_items();
         s
@@ -540,6 +543,58 @@ impl State {
             self.body_dirty = false;
             self.disk_sig = self.note_by_file(file).and_then(file_signature);
         }
+    }
+
+    /// 桌面贴纸保存正文：与主窗口保存走同一套留档/元数据/提醒同步规则。
+    /// 返回 Ok(true) 表示写入了新正文，Ok(false) 表示与磁盘一致（无需写盘）；Err 时保留内存与磁盘现状。
+    pub fn apply_sticker_body(&mut self, file: &str, body: &str) -> Result<bool, String> {
+        let Some(n) = self.note_by_file(file).cloned() else {
+            return Err("便签已不存在".into());
+        };
+        if n.deleted {
+            return Ok(false);
+        }
+        let open_main = self.open_file.as_deref() == Some(file) && !self.trash_view;
+        let disk_now = io::read_body(&n);
+        if disk_now == body {
+            if open_main {
+                self.body = body.to_string();
+                self.last_written_body = body.to_string();
+                self.body_dirty = false;
+            }
+            return Ok(false);
+        }
+        if !self.sticker_dirty {
+            // 贴纸没有改动：磁盘变化来自主窗口或外部编辑器，不能把贴纸里的旧文本写回去
+            return Ok(false);
+        }
+        // 覆盖前先把磁盘上的旧版本留档；若主窗口里同一便签还有未落盘的输入，也先存一份，绝不让它无声消失
+        io::save_history_snapshot(&n, &disk_now, &n.kind);
+        if open_main && self.body_dirty && self.body != body {
+            io::save_history_snapshot(&n, &self.body, &n.kind);
+        }
+        if let Err(e) = io::write_body(&n, body) {
+            self.status = format!("贴纸保存失败：{e}");
+            return Err(self.status.clone());
+        }
+        let now = util::now_ms();
+        if let Some(m) = self.note_mut_by_file(file) {
+            m.title = util::derive_title(body);
+            m.tags = if m.kind == "md" { util::parse_tags_from_body(body) } else { Vec::new() };
+            m.updated = now;
+            m.rm_unread = false;
+        }
+        self.reminders.sync_after_save(file, body, now);
+        self.reminders.save();
+        self.rebuild_items();
+        io::save_index(&self.index);
+        if open_main {
+            self.body = body.to_string();
+            self.last_written_body = body.to_string();
+            self.body_dirty = false;
+            self.disk_sig = self.note_by_file(file).and_then(file_signature);
+        }
+        Ok(true)
     }
 
     pub fn set_color_for_file(&mut self, file: &str, color: i32) {

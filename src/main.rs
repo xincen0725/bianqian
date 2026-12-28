@@ -12,6 +12,7 @@ mod mdview;
 mod quicknote;
 mod remind;
 mod remindui;
+mod sticker;
 mod storage_models;
 mod tray;
 mod util;
