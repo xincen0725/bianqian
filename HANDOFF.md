@@ -1,0 +1,127 @@
+# 交接手册 HANDOFF
+
+> 写给下一位接手 bianqian 的人或新会话里的 AI：先读完这一页，再动手。
+> 最后核对时间：2026-12-31（Asia/Shanghai）。每次闭环发版后更新「一、当前状态」与「七、下一步」。
+
+## 一、当前状态（一分钟版）
+
+| 项 | 值 |
+|---|---|
+| 项目 | **bianqian 便签**：Rust 原生 Win32 自绘桌面便签 / 纯文本 Markdown 笔记，单文件免安装便携 |
+| 仓库 | `D:\DSH\bianqian`，远程 `git@github.com:xincen0725/bianqian.git`，分支 `main` |
+| 版本 | **v0.2.7**（`Cargo.toml`、`Cargo.lock`、`assets/app.rc` 的 `FILEVERSION 0,2,7,0` 一致） |
+| 代码基线 | v0.2.7 程序提交 `b46acc7fcbd3f1f1cc115807c053fd33944dea00`（短 `b46acc7`，2026-12-28）；2026-12-31 `git ls-remote origin refs/heads/main` 核对时远程指向它。其后的 2026-12-31 文档提交只新增本手册、修正 README 字段名并记录到 CHANGELOG，**未改任何源码、资源或 exe** |
+| 本地 HEAD | `b46acc7` 之上的文档提交（用 `git log -1 --format=%H` 看）；`git status -sb` 应显示 `main...origin/main` 且无改动文件。若 HEAD 已比它更新，以 `git log` 与 CHANGELOG 为准 |
+| 交付物 | 仓库根目录 **`bianqian.exe`** 是用户实际双击的程序。它在 `.gitignore` 里，不随 git 走，必须手工从 `target\release\bianqian.exe` 同步 |
+| 当前二进制 | 729600 字节，根目录与 `target\release\bianqian.exe` 的 SHA256 均为 `C6DEF83AD78287B5E296DDCEBEB4DF9C71A9CACD15FBF4C344DCA113C3494A82` |
+| 工具链 | Windows + Rust `cargo 1.98.1` / `rustc 1.98.1`（edition 2024）+ Python 3.13.14；第三方 crate 只有 `serde`、`serde_json`，其余是手写 Win32/GDI 外部声明 |
+| 构建 | `cargo build --release --offline`（release：`opt-level="z"`、LTO、`strip`、`panic="abort"`；2026-12-31 复核可离线构建、无待编译改动） |
+| 最后全量回归 | 2026-12-28，针对 v0.2.7 二进制，日志 `D:\DSH\_patch\finalrun.log`：全部通过；`cargo test --offline remind` 8/8（2026-12-31 复核仍通过） |
+
+**一句话结论**：v0.2.1 → v0.2.7 的修复与功能全部已提交、已推送、已构建并同步到根目录 exe、已在隔离实例里回归通过；目前没有半成品分支或未提交改动。下一步是接手用户的新需求或继续处理审计残留（见第七节，均为候选、未逐项确认现状）。
+
+## 二、铁律（先读，违背会直接伤到用户）
+
+1. **绝不抢焦点、绝不动真实鼠标键盘。** 用户明确制止过「抢窗口」。所有界面验证只对 `D:\DSH\_patch\runs\<name>\` 里的隔离副本做：`CreateProcess` 隐藏启动，用 `PostMessage` / `SendMessage` 向该进程的窗口发消息；自绘窗口需要真实收到 `WM_PAINT` 时只允许 `ShowWindow(hwnd, SW_SHOWNOACTIVATE=4)`。不要 `SetForegroundWindow`、不要 `SendInput` / 真实点击、不要对用户正在使用的根目录实例做实验。
+2. **根目录 `bianqian.exe` 才是用户入口。** 每次 `cargo build --release` 之后立刻 `Copy-Item target\release\bianqian.exe bianqian.exe -Force`，并核对两者 SHA256 与文件版本。v0.2.3 修过的「点颜色闪退」根因之一就是根目录 exe 还是旧构建。不要把 exe 或 `data\` 加进 git。
+3. **测试只碰隔离目录。** `D:\DSH\bianqian\data\` 是用户真实便签数据（`notes\`、`trash\`、`history\`、`index.json`、`prefs.json`、`reminders.json`），任何测试、清理、演示都不要读写它。回归 harness 自带隔离目录。
+4. **构建与依赖**：`cargo build --release --offline`；只有 `serde` / `serde_json`，新功能优先用标准库与 `src/winapi_glue.rs` 手写声明，不轻易加 crate。保持编译 0 warning。
+5. **提交**：用户已长期授权每个闭环批次自行 `git add <明确文件>` → `git commit` → `git push origin main`，不用再问。只加源码、资源、文档；不加 `data\`、`*.exe`、`target\`、外部 `_patch`。推送若怕 SSH 卡住：
+   `$env:GIT_SSH_COMMAND = "ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new"; git push origin main`
+6. **质量铁律**：测试全绿不等于能跑能用，可运行性/真实绘制要独立验证；结论必须留证据；没做过的事不写进 CHANGELOG/README/交接。新功能要新增对应 `verify_*.py`，自绘界面尽量用 `PrintWindow` 真实抓图核对像素，而不是只看断言。
+7. **每次发版同步五处**：`Cargo.toml`、`Cargo.lock`、`assets/app.rc` 版本；`CHANGELOG.md` 新段落；`README.md` 特性与快捷键；程序内 F1 帮助（`wndproc.rs` 的 `show_shortcuts_help` 一带）与本手册第一节。最后别忘了根目录 exe。
+8. **外部目录是资产，不要当垃圾清掉**：`D:\DSH\_patch\tests`（回归脚本）、`runs`（隔离运行目录）、`shots`（像素证据）、`orig\bianqian_orig.exe`（旧版对照）、`backup-src-before-batch1`、`D:\DSH\_audit`（原始审计报告与 harness 依赖的 `win32drv.py`）。`D:\DSH\_patch\bianqian` 是合入前工作副本，已过时，不是被测对象。清理进程时只杀 `runs` 目录下的测试实例，绝不碰根目录实例。
+
+## 三、代码地图（`src/`，2026-12-28 时点）
+
+| 文件 | 大小 | 职责 |
+|---|---|---|
+| `main.rs` | 4.3 KB | 入口、模块声明、单实例互斥锁（按 exe 所在目录区分便携副本）、唤醒同目录已有主窗口、启动日志/崩溃日志落点 |
+| `app.rs` | 38 KB | `State` 全局状态与 `app::with` / 只读 `app::peek`；便签增删改、保存门禁、历史快照、贴纸回写 `apply_sticker_body` 等业务规则 |
+| `wndproc.rs` | 188 KB | 主窗口过程与多数子控件子类化：命令分发、工具栏、列表、标签抽屉（含拖拽调高）、编辑器、查找、导入导出、对话框、F1 帮助；也放 `fill_editor_from_state`、`outline_jump`、`follow_wiki_link`、`sync_main_after_sticker`、`show_shortcuts_help` |
+| `draw.rs` | 55 KB | GDI 自绘：主窗/工具栏/卡片列表/文档栏/预览渲染（含外链与 `wiki:` 双链热区、任务框、表格）/深色主题配色 |
+| `controls.rs` | 13.6 KB | 控件 ID、共享字体、主题调色板与画刷缓存，以及热键文本解析（`parse_hotkey` / `format_hotkey`） |
+| `gui.rs` | 16.5 KB | 主界面构建：主窗口 + 自绘卡片列表 + 标签抽屉 + 文档标题栏 + 编辑器/预览 + 自绘状态栏 |
+| `mdview.rs` | 19 KB | Markdown 解析：`Block`（含 `Table`）、`Span`（含 `WikiLink(String)`）、`inline()` 等；被预览与测试直接 include |
+| `outline.rs` | 12.8 KB | v0.2.6 文档大纲：`BIANQIAN_OUTLINE` 工具窗 + `LISTBOX`；`headings()` 提取 H1/H2；`refresh_if_open`、`hide_with_main` / `restore_with_main`、`destroy_if_any` |
+| `sticker.rs` | 22.5 KB | v0.2.5 桌面贴纸：`BIANQIAN_STICKER` 无边框置顶工具窗，自绘标题条/抓手、拖动移动与改大小、防抖保存、与主窗双向同步 |
+| `remind.rs` | 37 KB | v0.2.2 提醒核心：`@提醒` 行解析/改写/触发移除、相对/钟点/每日/绝对时间、锚点与去重水位；文件末尾有 8 个单元测试 |
+| `remindui.rs` | 10.5 KB | 到点提醒卡窗口（不抢焦点）与音效 `play_alert`（系统提示音/双音蜂鸣/静音） |
+| `quicknote.rs` | 11.3 KB | 全局速记小窗（`Ctrl+Alt+N`） |
+| `tray.rs` | 6.5 KB | 系统托盘图标、菜单、`TaskbarCreated` 重挂 |
+| `io.rs` | 33.7 KB | 数据根定位、原子写盘、索引/偏好/历史/回收站/提醒锚点读写、导入导出、JSON 备份 |
+| `storage_models.rs` | 5.2 KB | 存储结构：索引、便签元数据、`Prefs` 等 |
+| `util.rs` | 16.2 KB | 时间、字符串、路径、编码（UTF-8 BOM / UTF-16 / ANSI）、窗口位置等工具 |
+| `winapi_glue.rs` | 41.7 KB | 全部手写 Win32 / GDI / Shell / 进程 API 声明与常量；新用系统调用或消息常量先加这里 |
+| `assets/app.ico`、`assets/app.rc`、`assets/make_ico.py`、`build.rs` | — | 多尺寸图标与版本资源；`build.rs` 调 `windres` 编译链接 |
+
+**常用命令号**（`WM_COMMAND`）：`4009` 退出、`4010` 深色主题、`4011` 设置、`4012` 快捷键帮助、`4013` 文内查找、`4014` 设置提醒、`4015` 桌面贴纸、`4016` 文档大纲、`4020/4021/4022` 编辑/分栏/预览；列表右键 `5201..5205`；全局热键 `9002` = 显示/唤醒主窗（`HK_SHOW_MAIN`）；`9101` 速记保存后刷新、`9102` 贴纸关闭后刷新。
+**窗口类名**：`BIANQIAN_MAIN`、`BIANQIAN_STICKER`、`BIANQIAN_OUTLINE`、`BIANQIAN_LISTVIEW` 等，测试靠类名找窗口。
+
+**运行时数据**（exe 同目录 `data\`，首次启动自动建立）：`index.json`（索引/颜色/置顶/回收站/未读等）、`prefs.json`（窗口、主题、热键、`wrap`、`split_ratio`、`tag_h`、`remind_sound` 等）、`notes\*.md|txt`（每条便签一个纯文本文件）、`trash\`（软删除保留 30 天）、`history\<便签>\`（覆盖保存/重命名/移除标签前的快照，每条约 20 版）、`reminders.json`（提醒锚点与水位，提醒本身在正文 `@提醒` 行）、`startup.log` / `crash.log`。
+
+## 四、已交付版本（本轮，新的在上）
+
+| 版本 / 提交 | 内容 |
+|---|---|
+| **v0.2.7** `b46acc7` | 全量审查修复：`prefs.tag_h` 标签抽屉上沿 6px 抓取带拖拽调高（`IDC_SIZENS`、`[76, 客户高/3]`、落盘重启保持、只点不拖不改）；主窗隐藏到托盘时大纲一并隐藏、唤醒恢复，手动关闭的大纲不自动弹出；编辑器变更/灌入/贴纸回写都刷新大纲；删 `CARD_H_FOR_TEST`、`rel_rect_adj` 死代码 |
+| **v0.2.6** `9d05b4f` | `src/outline.rs` 文档大纲（H1/H2，ATX + Setext，跳过围栏代码块；点击跳转，纯预览自动切回编辑）；`[[笔记标题]]` 双链：`Span::WikiLink`、蓝色下划线热区、应用内跳转（大小写不敏感、全等优先子串兜底、跳过已删除、目标被筛选隐藏时先清筛选） |
+| **v0.2.5** `d0442ca` | 桌面贴纸模式 `src/sticker.rs`：置顶无边框、自绘标题条与 ↩/✕/右下角抓手、拖动移动改大小、约 0.9 s 防抖保存、Ctrl+S、Esc 收起；覆盖前留历史；与主窗双向同步、非脏不覆盖、写盘失败保编辑区、退出前落盘 |
+| **v0.2.4** `dc084ca` | 提醒音效 `prefs.remind_sound`（0 系统提示音默认 / 1 双音蜂鸣 / 2 静音），设置对话框加「提醒音效」，后台线程播放不阻塞；`verify_remind_sound.py` 37/37 |
+| **v0.2.3** `6b25b6c` | 修复点工具栏「颜色」崩溃（根目录旧 exe 的 `RefCell` 嵌套借用 panic → 同步新 exe；源码 `app::peek` 等）与工具栏空白处按下后 `SetCapture` 不释放导致全窗口点不动 |
+| v0.2.2 及更早 | 提醒/闹钟（`@提醒` + 不抢焦点提醒卡 + 稍后 5 分钟 + 补触发/每日水位）；v0.2.1 第一批保命修复（`RefCell`、保存门禁、回收站恢复安全、历史快照、任务框局部替换、拖拽导入、应用图标、WM_QUERYENDSESSION 等）；v0.2.0 全面重构。详见 `CHANGELOG.md` 与 `git log` |
+
+历史提交链（`git log --oneline -12` 可核对）：`b46acc7` ← `9d05b4f` ← `d0442ca` ← `dc084ca` ← `6b25b6c` ← `98df0b5`（提醒）← `7a1b376`（GFM 表格、模态 DPI）← `d8b75d7` ← `52a16cc` ← `96c309f` ← `7a71629` ← `f40fe5c`（文内查找）。
+
+## 五、验证资产与怎么跑
+
+全部在仓库外（仅本机磁盘有，git 不跟踪）。新会话在同一台机器上直接可用；若换机器，至少带走 `D:\DSH\_patch\tests`、`D:\DSH\_audit\win32drv.py`、`D:\DSH\_patch\orig\bianqian_orig.exe`、`D:\DSH\_patch\shots`。
+
+- **`D:\DSH\_patch\tests\harness.py`**：GUI 回归公共库。`Case(name, exe=None, seed=None)` 在 `D:\DSH\_patch\runs\<name>\` 建隔离目录，把 exe 复制进去，`Case.start()` 隐藏启动，数据在 `case.dir\data\`（`index.json`、`notes\`、`prefs.json`）。常用：`c.main` 主窗句柄、`c.editor()`、`c.child(parent, cls, cid)`、`c.post/.send/.cmd(id)`、`c.click_card(idx)`、`c.notes()`、`c.read_note(file)`、`c.history_count(file)`、`c.alive()/.exit_code()/.stop()`；断言 `H.ok(name, cond, detail)`、`H.summarize()`；`H.seed_notes(d)` 两条种子便签；`H.type_chars(hwnd, text)` 用 `WM_CHAR`；`H.edit_text(hwnd)` 跨进程读 EDIT。`H.DEFAULT_EXE = D:\DSH\bianqian\target\release\bianqian.exe`；要测别的 exe 用 `Case(exe=...)` 或临时改这个常量。依赖 `D:\DSH\_audit\win32drv.py`（`import win32drv as D`，`D.find_all_windows(cls)`、`D.children(h)` 等）。
+- **专项回归**（在 `D:\DSH\_patch\tests` 下逐个 `python verify_xxx.py`，退出码 0 全过；每个脚本会打印 PASS/FAIL 明细与合计）：
+
+| 脚本 | 断言数 | 覆盖 |
+|---|---|---|
+| `regress1.py` | 68 | 早期全量基线（v0.2.1 起一直保持全绿；最终轮已拆入下列专项） |
+| `verify_toolbar_clicks.py` | 38 | 工具栏每个按钮、空白点击后无捕获残留、颜色菜单选色不崩 |
+| `verify_remind.py` / `verify_remind_edges.py` / `verify_remind_sound.py` | 63 / 24 / 37 | 到点弹窗与按钮、对话框校验回填清除、跨重启锚点与水位、三种音效不阻塞 |
+| `verify_sticker.py` | 46 | 贴纸打开/样式/正文一致/自动保存+历史/标题同步/双向同步/Esc ✕ ↩/退出前落盘 |
+| `verify_outline_wiki.py` / `verify_wiki_click.py` | 23 / 16 | 大纲列表/刷新/点击光标偏移/纯预览跳转/复用；真实预览窗按 GDI 测宽算坐标投 `WM_LBUTTONUP` 点双链各分支 |
+| `verify_tag_resize.py` / `verify_review_fixes.py` | 27 / 19 | 标签抽屉拖动夹取落盘重启、只点不拖、折叠、无捕获残留；`WM_CAPTURECHANGED/WM_CANCELMODE` 复位、大纲随托盘隐藏恢复、输入实时刷新大纲 |
+| 其余 | — | `verify_dpi_label` 12、`drop` 5、`export_import` 16、`filename_guard` 7、`find` 10、`history` 9、`hotkey_custom` 8、`hotkey` 3、`icon` 4、`remind_edges` 24、`rename_label` 5、`settings_hotkey` 8、`split` 6、`statusbar` 6、`struct_compare` 4、`trash_click` 5、`wrap` 3 |
+
+  `dbg_*.py`、`probe_*.py`、`repro_*.py`、`diag_*.py`、`shot_*.py` 是排查过程的诊断脚本，不计入回归。`tests\mdtest_batch2.exe`、`mdtest_orig.exe` 是编译好的旧产物；源码 `.rs` 为准。
+- **`D:\DSH\_patch\tests\mdtest_batch2.rs`**：`include!(r"D:\DSH\bianqian\src\mdview.rs")` 直接测仓库当前解析器（29 项）。编译运行：`cd D:\DSH\_patch\tests; rustc --edition 2024 -O mdtest_batch2.rs -o mdtest_batch2.exe; .\mdtest_batch2.exe`。
+- **单元测试**：`cd D:\DSH\bianqian; cargo test --offline remind` → 8 passed。
+- **最终回归日志** `D:\DSH\_patch\finalrun.log`（v0.2.7，根目录/target 同一哈希）：全部 `verify_*.py` 通过。其中 `verify_final_label.py` 显示 6 项中 4 PASS / 2 FAIL——两条 FAIL 都是脚本故意对**旧版对照** `D:\DSH\_patch\orig\bianqian_orig.exe` 断言「修复前应有缺陷」，现行 exe 在自己断言上全过，不是回归。它同时说明旧对照 exe 仍在原位可用。
+- **像素证据** `D:\DSH\_patch\shots\`：`v025_sticker.png`（320×300 贴纸：标题条文字、↩、✕、右下两行抓手）、`v026_outline.png`（280×380 大纲窗：标题栏、LISTBOX 文字、选中高亮）、`v026_main.png`、`v026_main_work.png`。用 `PrintWindow(hwnd, mem, 2)` 抓取后逐像素 ASCII 核对过。
+- **提交说明草稿**在 `D:\DSH\_patch\msg-*.txt`，之前用 `git commit -F <文件>`。`D:\DSH\_audit\AUDIT-REPORT-v2.md` 是 v0.2.0 时点的 60 KB 全面审查报告。
+
+## 六、踩过的坑（已实测，别重犯）
+
+- **根目录 exe 过期**：改完源码只编译不同步根目录 = 用户仍运行旧版。v0.2.3 的头号事故。每次核对 SHA256；构建后 Grep 版本也要看 `assets/app.rc`。
+- **`app::with` 里不能嵌套再借用 State**：会 `RefCell` 重入 panic，release `panic="abort"` 直接 0xC0000409。只读一律 `app::peek`。
+- **鼠标捕获**：只有真正按在按钮上才 `SetCapture`；`WM_LBUTTONUP` 即使 `pressed < 0` 也要检查 `GetCapture()==hwnd` 兜底释放；`WM_CAPTURECHANGED|WM_CANCELMODE` 清拖拽状态。否则界面「活着但点哪都没反应」。
+- **跨进程取文本**：EDIT/LISTBOX 在别的进程，必须 `SendMessage(WM_GETTEXTLENGTH)` + `WM_GETTEXT`（或 `LB_GETCOUNT 0x018B` / `LB_GETTEXT 0x0189`），`GetWindowTextLengthW` 对跨进程无效。`SendMessageW` 的指针参数用 `ctypes.cast(buf, c_void_p).value`。光标到末尾 `EM_SETSEL` 用 `0x7FFFFFFF, 0x7FFFFFFF`。
+- **GDI 字形回退假象**：`GetGlyphIndicesW` 对 `Microsoft YaHei UI` 查 ↩ U+21A9、✕ U+2715、▾ U+25BE、▸ U+25B8、☑ U+2611、☐ U+2610 返回 `0xFFFF`「缺字形」，但实际绘制经字体链接回退有清晰笔画（抓图确认）。不要据此换符号。
+- **贴纸 EDIT 子类化顺序**：必须先 `SetWindowTextW` 灌入初始正文，再把 EDIT 子类化；反过来初始文本会被转发给尚未登记的旧窗口过程而丢失。非脏贴纸保存不清 EDIT 的 modified 位、不覆盖磁盘。
+- **大纲首次打开为空**：`refresh()` 只在可见时填列表，必须**先 `ShowWindow` 再 `refresh()`**。关闭只隐藏复用；主窗托盘隐藏用 `hide_with_main` 记标志，`show_main` 里 `restore_with_main`，用户手动关的不自动弹。
+- **标签抽屉拖拽**：抓取带是标签面板顶部 `dpi_scale(6)`；别和 y≈14 头部折叠/展开点击冲突；`prefs.json` 在该测试的 `case.dir\data\` 下读。上限 `max(client.h/3, 140)` 再与下限 76 夹取（客户高 720 → 上限 240）。
+- **`verify_final_label.py` 的 2 个 FAIL 属预期**（见第五节），别把它们当回归去「修」现行代码。
+- **文档小坑已修**：README 提醒音效一行原来 `remind_sound` 的 `r` 被写成一个孤立回车符（`\r` + `emind_sound`），纯文本看起来像丢字；2026-12-31 已改回正常 `remind_sound`。
+
+## 七、下一步与待确认的候选（没有排期，均需先核实）
+
+`D:\DSH\_audit\AUDIT-REPORT-v2.md` 写于 v0.2.0，大量条目已在 v0.2.1–v0.2.7 处理；下列只是**尚未逐项核实**的方向，不要当成已知缺陷直接开工，也不要在对外说明里声称已修或仍存在：
+
+- P2-3 深色模式完整性：弹出菜单、设置/重命名/历史对话框与速记窗标题栏是否仍为浅色，需要真实抓图核对。
+- P2-4 紧凑密度卡片摘要高度、只选一个标签时「全部满足/任一满足」按钮的视觉提示。
+- P2-8 智能视图/快捷筛选（无标签、待办未完成、今日修改）——拖拽导入部分已做。
+- P2-11 历史版本体验：单条快照删除、版本差异对比、频繁保存占满 20 版上限。
+- 更早 P1-4（速记窗生命周期细节）、P1-5（导入导出一致性细节）、P1-11（列表 `WM_KEYDOWN` 吞未处理键）等未逐条复核。
+
+接手后的推荐动作：
+1. `cd D:\DSH\bianqian; git status -sb; git log --oneline -8`，确认历史里至少有 v0.2.7 的 `b46acc7`，其后的变化是文档提交还是已有新代码提交；核对根目录与 target exe 哈希是否仍为第一节的值。
+2. 读 `CHANGELOG.md` 顶部 30 行、`README.md` 特性与快捷键、本手册。
+3. 要改动前先复现/核实：从隔离实例跑现有对应 `verify_*.py` 建立基线；改完新增/更新专项脚本；重建 release → 同步根目录 exe → 全量回归 → 更新版本与文档 → commit + push → 更新本手册第一节。
+4. 若用户提的是全新需求，直接按上述流程办；若用户只说「继续」，先列出候选并实际核查两三项后给出有证据的建议，再动手。
