@@ -32,27 +32,29 @@
 7. **每次发版同步五处**：`Cargo.toml`、`Cargo.lock`、`assets/app.rc` 版本；`CHANGELOG.md` 新段落；`README.md` 特性与快捷键；程序内 F1 帮助（`wndproc.rs` 的 `show_shortcuts_help` 一带）与本手册第一节。最后别忘了根目录 exe。
 8. **外部目录是资产，不要当垃圾清掉**：`D:\DSH\_patch\tests`（回归脚本）、`runs`（隔离运行目录）、`shots`（像素证据）、`orig\bianqian_orig.exe`（旧版对照）、`backup-src-before-batch1`、`D:\DSH\_audit`（原始审计报告与 harness 依赖的 `win32drv.py`）。`D:\DSH\_patch\bianqian` 是合入前工作副本，已过时，不是被测对象。清理进程时只杀 `runs` 目录下的测试实例，绝不碰根目录实例。
 
-## 三、代码地图（`src/`，2026-12-28 时点）
+## 三、代码地图（`src/`，按 v0.2.8 源文件实测体量）
+
+体量取 `Get-ChildItem src -File` 的字节数（KB = 字节/1024，四舍五入一位小数），只作定位参考，不必逐版校准；`wndproc.rs` 超过 4000 行，改前先 `grep` 定位函数名。
 
 | 文件 | 大小 | 职责 |
 |---|---|---|
-| `main.rs` | 4.3 KB | 入口、模块声明、单实例互斥锁（按 exe 所在目录区分便携副本）、唤醒同目录已有主窗口、启动日志/崩溃日志落点 |
-| `app.rs` | 38 KB | `State` 全局状态与 `app::with` / 只读 `app::peek`；便签增删改、保存门禁、历史快照、贴纸回写 `apply_sticker_body` 等业务规则 |
-| `wndproc.rs` | 188 KB | 主窗口过程与多数子控件子类化：命令分发、工具栏、列表、标签抽屉（含拖拽调高）、编辑器、查找、导入导出、对话框、F1 帮助；也放 `fill_editor_from_state`、`outline_jump`、`follow_wiki_link`、`sync_main_after_sticker`、`show_shortcuts_help` |
-| `draw.rs` | 55 KB | GDI 自绘：主窗/工具栏/卡片列表/文档栏/预览渲染（含外链与 `wiki:` 双链热区、任务框、表格）/深色主题配色 |
-| `controls.rs` | 13.6 KB | 控件 ID、共享字体、主题调色板与画刷缓存，以及热键文本解析（`parse_hotkey` / `format_hotkey`） |
-| `gui.rs` | 16.5 KB | 主界面构建：主窗口 + 自绘卡片列表 + 标签抽屉 + 文档标题栏 + 编辑器/预览 + 自绘状态栏 |
-| `mdview.rs` | 19 KB | Markdown 解析：`Block`（含 `Table`）、`Span`（含 `WikiLink(String)`）、`inline()` 等；被预览与测试直接 include |
-| `outline.rs` | 12.8 KB | v0.2.6 文档大纲：`BIANQIAN_OUTLINE` 工具窗 + `LISTBOX`；`headings()` 提取 H1/H2；`refresh_if_open`、`hide_with_main` / `restore_with_main`、`destroy_if_any` |
-| `sticker.rs` | 22.5 KB | v0.2.5 桌面贴纸：`BIANQIAN_STICKER` 无边框置顶工具窗，自绘标题条/抓手、拖动移动与改大小、防抖保存、与主窗双向同步 |
-| `remind.rs` | 37 KB | v0.2.2 提醒核心：`@提醒` 行解析/改写/触发移除、相对/钟点/每日/绝对时间、锚点与去重水位；文件末尾有 8 个单元测试 |
-| `remindui.rs` | 10.5 KB | 到点提醒卡窗口（不抢焦点）与音效 `play_alert`（系统提示音/双音蜂鸣/静音） |
-| `quicknote.rs` | 11.3 KB | 全局速记小窗（`Ctrl+Alt+N`） |
-| `tray.rs` | 6.5 KB | 系统托盘图标、菜单、`TaskbarCreated` 重挂 |
-| `io.rs` | 33.7 KB | 数据根定位、原子写盘、索引/偏好/历史/回收站/提醒锚点读写、导入导出、JSON 备份 |
-| `storage_models.rs` | 5.2 KB | 存储结构：索引、便签元数据、`Prefs` 等 |
-| `util.rs` | 16.2 KB | 时间、字符串、路径、编码（UTF-8 BOM / UTF-16 / ANSI）、窗口位置等工具 |
-| `winapi_glue.rs` | 41.7 KB | 全部手写 Win32 / GDI / Shell / 进程 API 声明与常量；新用系统调用或消息常量先加这里 |
+| `main.rs` | 4.2 KB | 入口、模块声明、单实例互斥锁（按 exe 所在目录区分便携副本）、唤醒同目录已有主窗口（**不要求窗口可见**，隐藏到托盘后也能唤醒）、启动日志/崩溃日志落点 |
+| `app.rs` | 38.5 KB | `State` 全局状态与 `app::with` / 只读 `app::peek`；便签增删改、保存门禁、历史快照、贴纸回写 `apply_sticker_body`、强制重载 `reload_open_note_from_disk` 等业务规则 |
+| `wndproc.rs` | 186.2 KB | 主窗口过程与多数子控件子类化：命令分发、工具栏、列表（含 PageUp/PageDown/Home/End）、标签抽屉（含拖拽调高）、编辑器、查找、导入导出、对话框、F1 帮助；也放 `fill_editor_from_state`、`outline_jump`、`follow_wiki_link`、`sync_main_after_sticker`、`show_shortcuts_help` |
+| `draw.rs` | 53.9 KB | GDI 自绘：主窗/工具栏/卡片列表（舒适与紧凑两种密度）/文档栏/预览渲染（含外链与 `wiki:` 双链热区、任务框、表格）/深色主题配色 |
+| `controls.rs` | 13.3 KB | 控件 ID、共享字体、主题调色板与画刷缓存，以及热键文本解析（`parse_hotkey` / `format_hotkey`） |
+| `gui.rs` | 16.3 KB | 主界面构建：主窗口 + 自绘卡片列表 + 标签抽屉 + 文档标题栏 + 编辑器/预览 + 自绘状态栏；构建后按偏好套用主题 |
+| `mdview.rs` | 18.6 KB | Markdown 解析：`Block`（含 `Table`）、`Span`（含 `WikiLink(String)`）、`inline()` 等；被预览与测试直接 include |
+| `outline.rs` | 12.5 KB | v0.2.6 文档大纲：`BIANQIAN_OUTLINE` 工具窗 + `LISTBOX`；`headings()` 提取 H1/H2；`refresh_if_open`、`hide_with_main` / `restore_with_main`、`destroy_if_any` |
+| `sticker.rs` | 23.3 KB | v0.2.5 桌面贴纸：`BIANQIAN_STICKER` 无边框置顶工具窗，自绘标题条/抓手、拖动移动与改大小、防抖保存（`EN_CHANGE` + `SUPPRESS_DIRTY`）、与主窗双向同步 |
+| `remind.rs` | 36.2 KB | v0.2.2 提醒核心：`@提醒` 行解析/改写/触发移除、相对/钟点/每日/绝对时间、锚点与去重水位；文件末尾有 8 个单元测试 |
+| `remindui.rs` | 10.3 KB | 到点提醒卡窗口（不抢焦点）与音效 `play_alert`（系统提示音/双音蜂鸣/静音） |
+| `quicknote.rs` | 11.1 KB | 全局速记小窗（`Ctrl+Alt+N`） |
+| `tray.rs` | 6.4 KB | 系统托盘图标、菜单、`TaskbarCreated` 重挂；`tray_on` 只表示图标已挂上 |
+| `io.rs` | 32.9 KB | 数据根定位、原子写盘、索引/偏好/历史/回收站/提醒锚点读写、导入导出、JSON 备份 |
+| `storage_models.rs` | 5.1 KB | 存储结构：索引、便签元数据、`Prefs` 等 |
+| `util.rs` | 15.8 KB | 时间、字符串、路径、编码（UTF-8 BOM / UTF-16 / ANSI）、窗口位置等工具 |
+| `winapi_glue.rs` | 40.8 KB | 全部手写 Win32 / GDI / Shell / 进程 API 声明与常量（消息号、`SWP_NOACTIVATE`、`IDC_SIZENS` 等）；新用系统调用或消息常量先加这里 |
 | `assets/app.ico`、`assets/app.rc`、`assets/make_ico.py`、`build.rs` | — | 多尺寸图标与版本资源；`build.rs` 调 `windres` 编译链接 |
 
 **常用命令号**（`WM_COMMAND`）：`4009` 退出、`4010` 深色主题、`4011` 设置、`4012` 快捷键帮助、`4013` 文内查找、`4014` 设置提醒、`4015` 桌面贴纸、`4016` 文档大纲、`4020/4021/4022` 编辑/分栏/预览；列表右键 `5201..5205`；全局热键 `9002` = 显示/唤醒主窗（`HK_SHOW_MAIN`）；`9101` 速记保存后刷新、`9102` 贴纸关闭后刷新。
@@ -85,6 +87,7 @@
 |---|---|---|
 | `regress1.py` | 68 | 早期全量基线（v0.2.1 起一直保持全绿；最终轮已拆入下列专项） |
 | `verify_audit_fixes2.py` | 62 | v0.2.8 审查修复专项：外部修改重载、历史覆盖同步、回收站预览跟随+状态栏胶囊退出、设置托盘开关关→开、贴纸 Delete 关窗即存/防抖保存、隐藏窗单实例唤醒、深色标题栏（主/设置/历史/大纲）、列表 Home/End/PageUp/PageDown、Esc 三态、标签按钮抓图像素、回收站 F2 守卫 |
+| `verify_final_label.py` | 4（默认）/ 8（`--baseline`） | 重命名对话框提示条：字体句柄非 0、真实文本按 GDI 实测折行后高度够用、不压住输入框、Esc 后关闭。默认只测当前构建；`--baseline` 追加旧对照 exe 的负向断言（预期 2 FAIL） |
 | `verify_toolbar_clicks.py` | 38 | 工具栏每个按钮、空白点击后无捕获残留、颜色菜单选色不崩 |
 | `verify_remind.py` / `verify_remind_edges.py` / `verify_remind_sound.py` | 63 / 24 / 37 | 到点弹窗与按钮、对话框校验回填清除、跨重启锚点与水位、三种音效不阻塞 |
 | `verify_sticker.py` | 46 | 贴纸打开/样式/正文一致/自动保存+历史/标题同步/双向同步/Esc ✕ ↩/退出前落盘 |
@@ -95,7 +98,7 @@
   `dbg_*.py`、`probe_*.py`、`repro_*.py`、`diag_*.py`、`shot_*.py` 是排查过程的诊断脚本，不计入回归。`tests\mdtest_batch2.exe`、`mdtest_orig.exe` 是编译好的旧产物；源码 `.rs` 为准。`verify_sticker.py` 第 4 节拖拽尺寸断言已改为先采样真实 `GetCursorPos`：光标在测试期间被真实移动时跳过「尺寸不变」断言（避免长套件里物理鼠标位移导致偶发 FAIL）。
 - **`D:\DSH\_patch\tests\mdtest_batch2.rs`**：`include!(r"D:\DSH\bianqian\src\mdview.rs")` 直接测仓库当前解析器（29 项）。编译运行：`cd D:\DSH\_patch\tests; rustc --edition 2024 -O mdtest_batch2.rs -o mdtest_batch2.exe; .\mdtest_batch2.exe`。
 - **单元测试**：`cd D:\DSH\bianqian; cargo test --offline remind` → 8 passed。
-- **最终回归日志** `D:\DSH\_patch\finalrun.log`（v0.2.8，根目录/target 同一哈希 `19DBD067…`）：27 个 `verify_*.py` + `regress1.py` 全部 `RC=0`、日志内 `[FAIL]` 计数为 0。`verify_final_label.py` 单独运行仍显示 6 项中 4 PASS / 2 FAIL——两条 FAIL 都是脚本故意对**旧版对照** `D:\DSH\_patch\orig\bianqian_orig.exe` 断言「修复前应有缺陷」，不是回归。它同时说明旧对照 exe 仍在原位可用。
+- **最终回归日志** `D:\DSH\_patch\finalrun.log`（v0.2.8，根目录/target 同一哈希 `19DBD067…`）：27 个 `verify_*.py` + `regress1.py` 全部 `RC=0`、日志内 `[FAIL]` 计数为 0。`verify_final_label.py` 已改为**默认只测当前构建**（被测对象 `H.DEFAULT_EXE`，运行前打印 exe 尺寸/mtime/SHA 前缀），默认 4/4 PASS、退出码 0，可并入全量套件；只有显式 `python verify_final_label.py --baseline`（或 `BIANQIAN_BASELINE=1`）才会追加对旧对照 `D:\DSH\_patch\orig\bianqian_orig.exe` 的负向断言——那两条预期 FAIL（需 40px 实 24px、`font=0`）并以退出码 1 结束，属设计如此。改前该脚本的「新版」曾写死 `D:\DSH\_patch\bianqian\target\release\bianqian.exe`（2026-12-27 的 591872 字节旧构建），测的不是现行版本。下次全量套件可把它并入，共 28 个脚本。
 - **像素证据** `D:\DSH\_patch\shots\`：`v025_sticker.png`（320×300 贴纸：标题条文字、↩、✕、右下两行抓手）、`v026_outline.png`（280×380 大纲窗：标题栏、LISTBOX 文字、选中高亮）、`v026_main.png`、`v026_main_work.png`、`v028_compact.png`（紧凑卡片单行摘要）、`v028_compact2.png`（紧凑卡片两行摘要，无裁切）。用 `PrintWindow(hwnd, mem, 2)` 抓取后逐像素/目视核对过；标签按钮激活底色用 `GetPixel` 取到未选 (255,255,255) → 选 1 个 (232,240,254)。
 - **提交说明草稿**在 `D:\DSH\_patch\msg-*.txt`，之前用 `git commit -F <文件>`。`D:\DSH\_audit\AUDIT-REPORT-v2.md` 是 v0.2.0 时点的 60 KB 全面审查报告。
 
@@ -109,7 +112,8 @@
 - **贴纸 EDIT 子类化顺序**：必须先 `SetWindowTextW` 灌入初始正文，再把 EDIT 子类化；反过来初始文本会被转发给尚未登记的旧窗口过程而丢失。非脏贴纸保存不清 EDIT 的 modified 位、不覆盖磁盘。
 - **大纲首次打开为空**：`refresh()` 只在可见时填列表，必须**先 `ShowWindow` 再 `refresh()`**。关闭只隐藏复用；主窗托盘隐藏用 `hide_with_main` 记标志，`show_main` 里 `restore_with_main`，用户手动关的不自动弹。
 - **标签抽屉拖拽**：抓取带是标签面板顶部 `dpi_scale(6)`；别和 y≈14 头部折叠/展开点击冲突；`prefs.json` 在该测试的 `case.dir\data\` 下读。上限 `max(client.h/3, 140)` 再与下限 76 夹取（客户高 720 → 上限 240）。
-- **`verify_final_label.py` 的 2 个 FAIL 属预期**（见第五节），别把它们当回归去「修」现行代码。
+- **测试脚本里不要写死 exe 路径**：一律 `H.Case(exe=H.DEFAULT_EXE)` 或 `Case(exe=...)`。`verify_final_label.py` 曾把「新版」指向 `D:\DSH\_patch\bianqian\target\release\bianqian.exe`（合入前工作副本，停留在 2026-12-27 的 591872 字节），那 4 条 PASS 实际测的是 v0.2.1 时代构建。脚本现在会先打印被测 exe 的尺寸/mtime/SHA 前缀；看到尺寸不是当前值就知道测错了对象。
+- **负向对照要显式开关**：`verify_final_label.py` 的「旧版应有缺陷」断言只在 `--baseline` 下执行（预期 2 FAIL、退出码 1），默认跳过并打印 `[SKIP]`。默认全绿，`glob verify_*.py` 一把跑不会再看到误报红字。
 - **`SetWindowPos` 重绘标题栏必须带 `SWP_NOACTIVATE`**：v0.2.8 曾把 `apply_theme_mode` 提前到启动构建时调用，`set_titlebar_dark` 里的 `SetWindowPos(...|SWP_FRAMECHANGED)` 少了 `SWP_NOACTIVATE`，结果把本该隐藏/后台的主窗激活成前台窗口（实测抢焦点，`verify_remind` 焦点断言失败）。主题/标题栏重绘一律带 `SWP_NOACTIVATE`。
 - **`open_note` 对同文件会早退**：磁盘内容变了（外部修改同步、历史版本覆盖当前便签）必须走 `reload_open_note_from_disk` 强制重读，否则编辑器仍是旧内存文本。
 - **`tray_on` 只表示托盘图标是否挂上**：不要再用设置开关覆写它，否则「关闭到托盘」关→开后再 WM_CLOSE 会直接退出进程（v0.2.8 修复）。

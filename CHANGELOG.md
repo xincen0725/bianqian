@@ -17,6 +17,7 @@
 - 新增 `verify_audit_fixes2.py` 62/62：外部修改自动重载；历史版本覆盖后编辑器与磁盘一致；回收站条目预览跟随 + 状态栏胶囊退出 + 真实正文载入；设置托盘开关关→开后 WM_CLOSE 仍隐藏到托盘；贴纸 Delete 立即关窗即存与防抖自动保存；隐藏主窗后再次启动同目录 exe 唤醒；深色启动主窗/设置/历史/大纲标题栏 `DWMWA_USE_IMMERSIVE_DARK_MODE=1`；列表 Home/End/PageUp/PageDown；Esc 清搜索/退回收站/退预览；标签按钮抓图像素未选 (255,255,255) → 选 1 个 (232,240,254)；回收站 F2 不弹对话框
 - 全量回归 27 个脚本全部通过（`verify_sticker.py` 46/46、`verify_toolbar_clicks.py` 38/38、`regress1.py` 68/68、`verify_remind.py` 63/63 等）；`mdtest_batch2` 29/29；`cargo test --offline remind` 8/8
 - 真实像素抓图 `D:\DSH\_patch\shots\v028_compact.png`、`v028_compact2.png`：紧凑模式卡片单行/两行摘要排版正常，无裁切
+- 测试资产/文档（2027-01-01，不改程序行为与版本号）：`verify_final_label.py` 改为默认只测当前构建（4/4 PASS，退出码 0），旧对照的负向断言收进 `--baseline`；同时修掉它把「新版」误指 `_patch\bianqian` 旧构建（2026-12-27 的 591872 字节）导致测错对象的问题；`HANDOFF.md` 代码地图按 v0.2.8 源文件实测体量重写
 
 ## v0.2.7（全量审查修复：标签抽屉可调高 + 大纲随托盘同步 + 死代码清理）
 
