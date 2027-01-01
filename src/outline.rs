@@ -156,6 +156,7 @@ pub fn toggle(main: w::HWND) {
         }
         let (x, y, w_px, h_px) = outline_pos_size(main);
         w::SetWindowPos(hwnd, std::ptr::null_mut(), x, y, w_px, h_px, w::SWP_NOZORDER | w::SWP_NOACTIVATE);
+        crate::wndproc::set_titlebar_dark_pub(hwnd, crate::controls::is_dark());
         layout_list(hwnd);
         // 必须先显示再 refresh：refresh 只在窗口可见时填列表，隐藏状态下 IsWindowVisible 为 0 会直接返回
         w::ShowWindow(hwnd, w::SW_SHOWNOACTIVATE);

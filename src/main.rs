@@ -63,9 +63,7 @@ unsafe extern "system" fn enum_main_cb(h: winapi_glue::HWND, lp: isize) -> winap
         if cls != String::from_utf16_lossy(&ctx.class[..ctx.class.len().saturating_sub(1)]) {
             return 1;
         }
-        if winapi_glue::IsWindowVisible(h) == 0 {
-            return 1;
-        }
+        // 不要求窗口可见：主窗口「关闭到托盘」后是隐藏状态，再次双击 exe 仍要能把它唤醒
         // 只认「exe 目录与自己相同」的实例，绝不把别人目录里的窗口提到前台
         let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
         if let Some(other) = winapi_glue::window_exe_path(h) {

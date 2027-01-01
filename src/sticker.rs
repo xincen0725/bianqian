@@ -27,6 +27,8 @@ thread_local! {
     static TOP_HWND: Cell<w::HWND> = const { Cell::new(std::ptr::null_mut()) };
     static DRAG_MODE: Cell<u8> = const { Cell::new(0) };
     static DRAG_START: Cell<(i32, i32, i32, i32, i32, i32)> = const { Cell::new((0, 0, 0, 0, 0, 0)) };
+    /// 程序化灌入正文（打开贴纸 / 主窗口同步）期间置位，避免把 EN_CHANGE 当成用户编辑
+    static SUPPRESS_DIRTY: Cell<bool> = const { Cell::new(false) };
 }
 
 fn sc(v: i32) -> i32 {
@@ -122,8 +124,10 @@ pub fn open(file: &str) -> Result<(), String> {
         w::send_msg(ed, w::WM_SETFONT, C::font_edit() as usize, 1);
         w::send_msg(ed, w::EM_SETMARGINS, w::EC_LEFTMARGIN | w::EC_RIGHTMARGIN, (sc(10) as isize) | ((sc(10) as isize) << 16));
         // 必须先在未子类化时灌入正文：子类化后消息会转发到尚未登记的原窗口过程，EDIT 收不到 WM_SETTEXT
+        SUPPRESS_DIRTY.with(|s| s.set(true));
         w::set_window_text(ed, &crate::util::to_crlf(&body));
         w::send_msg(ed, w::EM_SETMODIFY, 0, 0);
+        SUPPRESS_DIRTY.with(|s| s.set(false));
         let old = w::SetWindowLongPtrW(ed, w::GWL_WNDPROC, sticker_edit_raw as *const () as isize);
         STICKER.with(|s| {
             *s.borrow_mut() = Some(StickerState { file: file.to_string(), edit: ed, title: title.clone(), color, old_proc: old, dirty: false });
@@ -276,10 +280,12 @@ pub fn sync_from_state(file: &str) {
         let mut s: u32 = 0;
         let mut e: u32 = 0;
         w::send_msg(ed, w::EM_GETSEL, &mut s as *mut u32 as usize, &mut e as *mut u32 as isize);
+        SUPPRESS_DIRTY.with(|x| x.set(true));
         w::set_window_text(ed, &want);
+        w::send_msg(ed, w::EM_SETMODIFY, 0, 0);
+        SUPPRESS_DIRTY.with(|x| x.set(false));
         let len = want.encode_utf16().count() as u32;
         w::send_msg(ed, w::EM_SETSEL, s.min(len) as usize, e.min(len) as isize);
-        w::send_msg(ed, w::EM_SETMODIFY, 0, 0);
         let top = TOP_HWND.with(|h| h.get());
         if !top.is_null() {
             let title = app::peek(|st| st.note_by_file(file).map(|n| n.title.clone()).unwrap_or_default());
@@ -394,6 +400,24 @@ fn sticker_raw_impl(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w:
                 w::SetTextColor(hdc, C::c_text());
                 w::SetBkColor(hdc, C::c_input_bg());
                 return C::brush_input() as isize;
+            }
+            w::WM_COMMAND => {
+                let id = (wp & 0xFFFF) as i32;
+                let code = ((wp >> 16) & 0xFFFF) as u32;
+                // EN_CHANGE=0x0300：EDIT 内容任何改动（打字/Delete/粘贴/撤销/剪切）都会发，
+                // 不能只靠 WM_CHAR 标脏，否则 Delete 等非字符键的修改关闭时会丢。
+                if id == 100 && code == 0x0300 && !SUPPRESS_DIRTY.with(|x| x.get()) {
+                    let has = STICKER.with(|s| s.borrow().is_some());
+                    if has {
+                        STICKER.with(|s| {
+                            if let Some(st) = s.borrow_mut().as_mut() {
+                                st.dirty = true;
+                            }
+                        });
+                        w::SetTimer(hwnd, TIMER_SAVE, 900, 0);
+                    }
+                    return 0;
+                }
             }
             w::WM_TIMER if wp == TIMER_SAVE => {
                 w::KillTimer(hwnd, TIMER_SAVE);

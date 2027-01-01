@@ -91,7 +91,7 @@ pub fn resolve_dark_mode(pref_mode: u8) -> bool {
     }
 }
 
-fn apply_theme_mode(hwnd: w::HWND) {
+pub fn apply_theme_mode(hwnd: w::HWND) {
     let mode = app::with(|st| st.prefs.dark_mode);
     let dark = resolve_dark_mode(mode);
     C::set_dark_mode(dark);
@@ -126,8 +126,8 @@ fn set_titlebar_dark(hwnd: w::HWND, dark: bool) {
         if w::DwmSetWindowAttribute(hwnd, w::DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const i32 as *const std::ffi::c_void, 4) != 0 {
             let _ = w::DwmSetWindowAttribute(hwnd, 19, &v as *const i32 as *const std::ffi::c_void, 4);
         }
-        // 触发非客户区边框重绘
-        w::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, w::SWP_NOMOVE | w::SWP_NOSIZE | w::SWP_NOZORDER | w::SWP_FRAMECHANGED);
+        // 触发非客户区边框重绘；必须带 SWP_NOACTIVATE：启动时重绘深色标题栏不能把窗口激活抢前台
+        w::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, w::SWP_NOMOVE | w::SWP_NOSIZE | w::SWP_NOZORDER | w::SWP_NOACTIVATE | w::SWP_FRAMECHANGED);
     }
 }
 
@@ -141,7 +141,7 @@ pub fn set_titlebar_dark_pub(hwnd: w::HWND, dark: bool) {
         if w::DwmSetWindowAttribute(hwnd, w::DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const i32 as *const std::ffi::c_void, 4) != 0 {
             let _ = w::DwmSetWindowAttribute(hwnd, 19, &v as *const i32 as *const std::ffi::c_void, 4);
         }
-        w::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, w::SWP_NOMOVE | w::SWP_NOSIZE | w::SWP_NOZORDER | w::SWP_FRAMECHANGED);
+        w::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, w::SWP_NOMOVE | w::SWP_NOSIZE | w::SWP_NOZORDER | w::SWP_NOACTIVATE | w::SWP_FRAMECHANGED);
     }
 }
 
@@ -1231,30 +1231,37 @@ fn editor_caret_stats() -> Option<(i32, i32, usize)> {
 }
 
 fn handle_statusbar_click(hwnd: w::HWND, x: i32) {
+    let mut hit: Option<u8> = None;
     STATUS_CHIP_RECTS.with(|sr| {
         for (rc, kind) in sr.borrow().iter() {
             let pt = w::POINT { x, y: w::client_rect(hwnd).h() - crate::gui::status_h() + crate::gui::dpi_scale(4) };
             if unsafe { w::PtInRect(rc, pt) } != 0 {
-                match kind {
-                    0 => {
-                        clear_filter_keep_box(Some(String::new()));
-                        app::with(|st| st.filter.clear());
-                    }
-                    1 => app::with(|st| st.clear_all_tags_filter()),
-                    2 => app::with(|st| st.trash_view = false),
-                    _ => {}
-                }
-                ui().rebuild_list(true);
-                ui().rebuild_tags();
-                ui().layout();
-                ui().redraw_all();
-                if !app::with(|st| st.trash_view) {
-                    ensure_open_valid_note();
-                }
-                return;
+                hit = Some(*kind);
+                break;
             }
         }
     });
+    let Some(kind) = hit else { return; };
+    if kind == 2 {
+        // 回收站视图胶囊：走完整的状态切换（先清占位预览状态再重新载入列表第一条）
+        toggle_trash_view();
+        return;
+    }
+    match kind {
+        0 => {
+            clear_filter_keep_box(Some(String::new()));
+            app::with(|st| st.filter.clear());
+        }
+        1 => app::with(|st| st.clear_all_tags_filter()),
+        _ => {}
+    }
+    ui().rebuild_list(true);
+    ui().rebuild_tags();
+    ui().layout();
+    ui().redraw_all();
+    if !app::with(|st| st.trash_view) {
+        ensure_open_valid_note();
+    }
 }
 
 // ---------------------------------------------------------------
@@ -1619,6 +1626,10 @@ fn cardlist_raw_body(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w
         w::WM_KEYDOWN => {
             let cur_sel = LIST_SEL.with(|s| s.get());
             let n = draw::card_views_len() as i32;
+            // 一屏可见几张卡片（按当前密度与列表客户区高度），供 PageUp / PageDown 翻页
+            let pitch = draw::card_item_pitch().max(1);
+            let view_h = unsafe { w::client_rect(hwnd).h() }.max(40) - if app::with(|st| st.trash_view) { 38 } else { 0 };
+            let page = (view_h / pitch).max(1);
             match wp as u32 {
                 w::VK_UP if n > 0 => {
                     let next = if cur_sel < 0 { 0 } else { (cur_sel - 1).max(0) };
@@ -1628,6 +1639,24 @@ fn cardlist_raw_body(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w
                 w::VK_DOWN if n > 0 => {
                     let next = (cur_sel + 1).min(n - 1);
                     open_list_index(next, false);
+                    return 0;
+                }
+                w::VK_PRIOR if n > 0 => {
+                    let next = (cur_sel.max(0) - page).max(0);
+                    open_list_index(next, false);
+                    return 0;
+                }
+                w::VK_NEXT if n > 0 => {
+                    let next = (cur_sel.max(0) + page).min(n - 1);
+                    open_list_index(next, false);
+                    return 0;
+                }
+                w::VK_HOME if n > 0 => {
+                    open_list_index(0, false);
+                    return 0;
+                }
+                w::VK_END if n > 0 => {
+                    open_list_index(n - 1, false);
                     return 0;
                 }
                 w::VK_RETURN => {
@@ -1646,9 +1675,8 @@ fn cardlist_raw_body(hwnd: w::HWND, msg: u32, wp: w::WPARAM, lp: w::LPARAM) -> w
                     rename_flow(ui().hwnd);
                     return 0;
                 }
-                _ => {}
+                _ => return unsafe { w::DefWindowProcW(hwnd, msg, wp, lp) },
             }
-            0
         }
         w::WM_CONTEXTMENU => {
             let x = (lp & 0xFFFF) as i16 as i32;
@@ -2924,7 +2952,7 @@ pub fn outline_jump(line_idx: usize, level: u8, text: &str) {
 }
 
 pub fn show_shortcuts_help(hwnd: w::HWND) {
-    let help = "便签快捷键一览\n\n全局热键（任何软件界面都可用，可在「偏好设置」里改成别的组合；被占用时启动日志会点名）：\n  Ctrl + Alt + N   全局新建 Markdown 便签\n  Ctrl + Alt + B   唤醒并显示主窗口\n\n窗口内快捷键：\n  Ctrl + N         新建 Markdown 便签\n  Ctrl + S         立即保存\n  Ctrl + F         文内查找（Enter 下一个 / Shift+Enter 上一个 / Esc 关闭）\n  Ctrl + Shift + F 跨笔记搜索（聚焦左侧搜索框）\n  Ctrl + E         编辑 / 预览 切换\n  Ctrl + Shift + E 左右分栏（编辑 + 预览）\n  Ctrl + Shift + T 窗口置顶 开关\n  Ctrl + Shift + P 把当前便签打开为桌面贴纸（无边框置顶小窗，Esc 或 ✕ 收起，Ctrl+S 立即保存）\n  Ctrl + Shift + O 打开/收起文档大纲（列出当前便签的 H1/H2 标题，点击条目跳转）\n  Ctrl + Backspace 删除光标前一个词\n  Tab              插入 4 空格缩进\n  F2               重命名当前便签\n  F1               打开本快捷键说明\n  Esc              先收起查找条；否则退出预览 / 清除标签与搜索筛选\n\n列表中：↑↓ 切换便签，Enter 编辑，Delete 移入回收站。\n标签面板：支持同时选中多个标签，右上角可切换「全部满足 / 任一满足」。\nMarkdown 预览：蓝色下划线链接可直接点击在浏览器打开；[[笔记标题]] 蓝色双链点击后在应用内跳转到标题匹配的便签（不区分大小写，全等优先，其次子串；回收站里的不算）。\n\n提醒：在便签正文里单独写一行「@提醒 时间 说明」，或在「更多」/ 右键菜单选「设置提醒…」。\n  例：@提醒 +30m 喝水（首次输入起计时，只响一次）\n      @提醒 09:30 站会（下一次到这个钟点，只响一次）\n      @提醒 每天 09:00 晨会（每天重复）\n      @提醒 2026-12-29 14:30 交周报（指定日期时刻）\n  到点后屏幕右下角弹出提醒卡（不抢焦点），可「打开便签」「稍后 5 分钟」或「知道了」；\n  一次性提醒触发后该行自动从正文移除，每日提醒保留并在第二天同一时刻再次提醒。";
+    let help = "便签快捷键一览\n\n全局热键（任何软件界面都可用，可在「偏好设置」里改成别的组合；被占用时启动日志会点名）：\n  Ctrl + Alt + N   全局新建 Markdown 便签\n  Ctrl + Alt + B   唤醒并显示主窗口\n\n窗口内快捷键：\n  Ctrl + N         新建 Markdown 便签\n  Ctrl + S         立即保存\n  Ctrl + F         文内查找（Enter 下一个 / Shift+Enter 上一个 / Esc 关闭）\n  Ctrl + Shift + F 跨笔记搜索（聚焦左侧搜索框）\n  Ctrl + E         编辑 / 预览 切换\n  Ctrl + Shift + E 左右分栏（编辑 + 预览）\n  Ctrl + Shift + T 窗口置顶 开关\n  Ctrl + Shift + P 把当前便签打开为桌面贴纸（无边框置顶小窗，Esc 或 ✕ 收起，Ctrl+S 立即保存）\n  Ctrl + Shift + O 打开/收起文档大纲（列出当前便签的 H1/H2 标题，点击条目跳转）\n  Ctrl + Backspace 删除光标前一个词\n  Tab              插入 4 空格缩进\n  F2               重命名当前便签\n  F1               打开本快捷键说明\n  Esc              先收起查找条；否则退出回收站视图 / 预览，或清除标签与搜索筛选\n\n列表中：↑↓ 切换便签，PageUp/PageDown 翻页，Home/End 首尾，Enter 编辑，Delete 移入回收站。\n标签面板：支持同时选中多个标签，右上角可切换「全部满足 / 任一满足」。\nMarkdown 预览：蓝色下划线链接可直接点击在浏览器打开；[[笔记标题]] 蓝色双链点击后在应用内跳转到标题匹配的便签（不区分大小写，全等优先，其次子串；回收站里的不算）。\n\n提醒：在便签正文里单独写一行「@提醒 时间 说明」，或在「更多」/ 右键菜单选「设置提醒…」。\n  例：@提醒 +30m 喝水（首次输入起计时，只响一次）\n      @提醒 09:30 站会（下一次到这个钟点，只响一次）\n      @提醒 每天 09:00 晨会（每天重复）\n      @提醒 2026-12-29 14:30 交周报（指定日期时刻）\n  到点后屏幕右下角弹出提醒卡（不抢焦点），可「打开便签」「稍后 5 分钟」或「知道了」；\n  一次性提醒触发后该行自动从正文移除，每日提醒保留并在第二天同一时刻再次提醒。";
     msgbox_info_w(hwnd, "快捷键与使用说明", help);
 }
 
@@ -3043,6 +3071,13 @@ fn toggle_trash_view() {
         fill_editor_from_state();
         ui().set_status("回收站视图（选中后点左下「恢复选中」，或点底部状态栏「回收站视图」返回）");
     } else {
+        // 离开回收站视图：回收站预览用的是占位文本而不是真实正文，
+        // 必须先清掉打开状态，再按正常流程从磁盘重新载入第一条便签（否则同文件会被 open_note 的早退逻辑跳过）。
+        app::with(|st| {
+            st.open_file = None;
+            st.body.clear();
+            st.body_dirty = false;
+        });
         let first = app::with(|st| st.visible().first().map(|n| n.file.clone()));
         if let Some(f) = first {
             open_note_for_ui(&f, false);
@@ -3166,6 +3201,10 @@ fn delete_open(hwnd: w::HWND) {
 }
 
 fn rename_flow(hwnd: w::HWND) {
+    if app::peek(|st| st.trash_view) {
+        ui().set_status("回收站里的便签不能重命名，请先恢复");
+        return;
+    }
     let target = selected_file_or_open();
     let Some(file) = target else {
         ui().set_status("请先选择一条便签");
@@ -3241,7 +3280,7 @@ fn history_flow(hwnd: w::HWND) {
                 crate::io::save_history_snapshot(&n, &cur_disk, &n.kind);
                 if crate::io::write_body(&n, &snap_text).is_ok() {
                     st.sync_note_meta_from_disk(&file);
-                    st.open_note(&file);
+                    st.reload_open_note_from_disk(&file);
                 }
             }
         });
@@ -3727,7 +3766,6 @@ unsafe fn set_combo_selection_from_state(st: &ModalState, hwnd: w::HWND) {
             let hk_show = read_hk(61);
             app::with(|s| {
                 s.prefs.close_to_tray = close_tray;
-                s.tray_on = close_tray && s.tray_on;
                 s.prefs.dark_mode = dark_mode;
                 s.prefs.compact_list = compact;
                 s.prefs.autosave_ms = autosave_ms;
@@ -4095,6 +4133,7 @@ fn history_dialog(parent: w::HWND, title: &str, times: &[&str], snaps: &[String]
             w::set_window_text(pl, &crate::util::to_crlf(first));
         }
         center_dialog_on_parent(parent, hwnd, 650, 446);
+        crate::wndproc::set_titlebar_dark_pub(hwnd, C::is_dark());
         run_modal_loop(parent, hwnd);
         (st.action, st.selected_idx)
     }
@@ -4194,6 +4233,7 @@ fn open_settings_dialog(parent: w::HWND) {
         let hwnd = w::CreateWindowExW(0, w::w(CLS_DIALOG).as_ptr(), t.as_ptr(), w::WS_OVERLAPPED | w::WS_CAPTION | w::WS_SYSMENU, 0, 0, 540, 566, parent, w::NULL_MENU, inst, &mut st as *mut ModalState as *mut std::ffi::c_void);
         if hwnd.is_null() { return; }
         center_dialog_on_parent(parent, hwnd, 540, 566);
+        crate::wndproc::set_titlebar_dark_pub(hwnd, C::is_dark());
         run_modal_loop(parent, hwnd);
         if st.action == 1 {
             ui().set_status("偏好设置已保存并生效");
@@ -4336,12 +4376,14 @@ fn pretranslate_main_shortcut(msg: &w::MSG) -> bool {
                 let (has_tag, has_filter, mode, trash) = app::with(|st| (!st.selected_tags.is_empty(), !st.filter.trim().is_empty(), st.preview_mode, st.trash_view));
                 if trash {
                     toggle_trash_view();
+                    true
                 } else if has_tag {
                     app::with(|st| st.clear_all_tags_filter());
                     ui().rebuild_list(true);
                     ui().rebuild_tags();
                     ui().redraw_all();
                     ui().set_status("已清除标签筛选");
+                    true
                 } else if has_filter {
                     clear_filter_keep_box(Some(String::new()));
                     app::with(|st| st.filter.clear());
@@ -4349,10 +4391,14 @@ fn pretranslate_main_shortcut(msg: &w::MSG) -> bool {
                     ui().redraw_all();
                     ensure_open_valid_note();
                     ui().set_status("已清除搜索关键词");
+                    true
                 } else if mode != 0 {
                     set_preview_mode(main_h, 0);
+                    true
+                } else {
+                    // 没有可取消的状态时不吞 Esc，让编辑器/输入法（如中文候选词取消）正常收到
+                    false
                 }
-                true
             }
             _ => false,
         }

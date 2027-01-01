@@ -44,7 +44,8 @@ pub fn install(hwnd: w::HWND) {
     ICON_INSTALLED.with(|c| c.set(ok));
     if ok {
         set_icon_version(hwnd);
-        crate::app::with(|st| st.tray_on = st.prefs.close_to_tray);
+        // tray_on 表示「托盘图标确实挂上了」；是否关闭窗口到托盘只看 prefs.close_to_tray
+        crate::app::with(|st| st.tray_on = true);
     }
 }
 
@@ -167,7 +168,6 @@ pub fn popup(hwnd: w::HWND) {
             10 => {
                 crate::app::with(|st| {
                     st.prefs.close_to_tray = !st.prefs.close_to_tray;
-                    st.tray_on = st.prefs.close_to_tray;
                     st.save_prefs();
                 });
             }

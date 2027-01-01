@@ -608,6 +608,8 @@ pub const VK_F5: u32 = 0x74;
 pub const VK_F11: u32 = 0x7A;
 pub const VK_PRIOR: u32 = 0x21;
 pub const VK_NEXT: u32 = 0x22;
+pub const VK_END: u32 = 0x23;
+pub const VK_HOME: u32 = 0x24;
 pub const VK_CONTROL: u32 = 0x11;
 pub const VK_APPS: u32 = 0x5D;
 

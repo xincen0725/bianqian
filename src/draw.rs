@@ -622,8 +622,8 @@ fn draw_card_item(hdc: w::HDC, card: &w::RECT, note: &CardView, selected: bool, 
 
     // 第 3 行：摘要。紧凑模式最多两行（行高按小字号实际字高 + 行距算），
     // 舒适模式保持单行。标签在紧凑模式下作为摘要首行的行内前缀，不再单独占一行。
-    let sr_top = if compact { card.top + sc(30) } else { tag_top + sc(23) };
-    let inner_h = (card.bottom - sc(4) - sr_top).max(0);
+    let sr_top = if compact { card.top + sc(28) } else { tag_top + sc(23) };
+    let inner_h = (card.bottom - (if compact { sc(2) } else { sc(4) }) - sr_top).max(0);
     if inner_h > 8 {
         let line_h = (measure_line_h(hdc, small) + sc(2)).max(sc(11));
         let lines = if compact { ((inner_h / line_h).max(1)).min(2) } else { 1 };
@@ -737,8 +737,9 @@ pub fn draw_tags_panel(hdc: w::HDC, client_rc: &w::RECT) {
 
     let mode_left = if !selected_tags.is_empty() { client_rc.w() - sc(130) } else { client_rc.w() - sc(76) };
     let mode_rc = w::RECT { left: mode_left, top: sc(5), right: mode_left + sc(68), bottom: hdr_h - sc(5) };
-    round_rect(hdc, &mode_rc, sc(4), if selected_tags.len() > 1 { C::c_accent_bg() } else { C::c_card() }, C::c_border());
-    text_rect_font(hdc, C::font_small(), &mode_rc, if match_all { "全部满足" } else { "任一满足" }, w::DT_CENTER | w::DT_VCENTER | w::DT_SINGLELINE, if selected_tags.len() > 1 { C::c_accent_dark() } else { C::c_dim() });
+    let mode_active = !selected_tags.is_empty();
+    round_rect(hdc, &mode_rc, sc(4), if mode_active { C::c_accent_bg() } else { C::c_card() }, C::c_border());
+    text_rect_font(hdc, C::font_small(), &mode_rc, if match_all { "全部满足" } else { "任一满足" }, w::DT_CENTER | w::DT_VCENTER | w::DT_SINGLELINE, if mode_active { C::c_accent_dark() } else { C::c_dim() });
 
     if !selected_tags.is_empty() {
         let cr = w::RECT { left: client_rc.w() - sc(58), top: sc(5), right: client_rc.w() - sc(6), bottom: hdr_h - sc(5) };

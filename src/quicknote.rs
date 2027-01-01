@@ -55,6 +55,7 @@ pub fn toggle_or_show(_parent: w::HWND) {
                 w::ShowWindow(top, w::SW_HIDE);
                 return;
             }
+            crate::wndproc::set_titlebar_dark_pub(top, C::is_dark());
             let (x, y, cw, ch) = quick_pos_size();
             w::SetWindowPos(top, (-1isize) as w::HWND, x, y, cw, ch, w::SWP_SHOWWINDOW | w::SWP_NOACTIVATE);
             w::ShowWindow(top, w::SW_SHOW);

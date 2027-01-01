@@ -116,6 +116,8 @@ impl MainUi {
         }
 
         ui().create_children(hinst);
+        // 启动即按偏好套用深色标题栏/编辑器主题（原先只在运行中切换主题时调用，导致深色偏好启动时标题栏发白）
+        crate::wndproc::apply_theme_mode(hwnd);
 
         unsafe {
             w::ShowWindow(hwnd, w::SW_SHOW);

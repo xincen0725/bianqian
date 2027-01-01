@@ -300,6 +300,32 @@ impl State {
         self.rebuild_items();
     }
 
+    /// 强制从磁盘重读指定便签的正文并替换当前编辑缓冲。
+    /// 与 open_note 不同：即使该便签已经是「当前打开」的也会真正读盘，
+    /// 用于外部修改同步、历史版本覆盖当前便签等「磁盘已变、内存必须跟着变」的场景。
+    pub fn reload_open_note_from_disk(&mut self, file: &str) -> bool {
+        let Some(n) = self.note_by_file(file).cloned() else {
+            return false;
+        };
+        if n.deleted {
+            return false;
+        }
+        match io::read_body_checked(&n) {
+            Ok(body) => {
+                self.open_file = Some(file.to_string());
+                self.body = body.clone();
+                self.last_written_body = body;
+                self.body_dirty = false;
+                self.disk_sig = file_signature(&n);
+                true
+            }
+            Err(e) => {
+                self.status = format!("读取失败（未载入，原文件保持不变）: {e}");
+                false
+            }
+        }
+    }
+
     /// 外部修改巡检（定时器调用）：返回 (是否已从磁盘重载, 可选提示消息)
     pub fn poll_external_changes(&mut self) -> (bool, Option<String>) {
         let Some(file) = self.open_file.clone() else {
@@ -326,8 +352,11 @@ impl State {
         if self.body_dirty {
             return (false, Some("磁盘文件已被外部修改：保存时会先把外部版本留档，不会静默覆盖".into()));
         }
-        self.open_note(&file);
-        (true, Some("已从磁盘同步外部最新修改".into()))
+        if self.reload_open_note_from_disk(&file) {
+            (true, Some("已从磁盘同步外部最新修改".into()))
+        } else {
+            (false, None)
+        }
     }
 
     pub fn new_note(&mut self, kind: &str) -> Option<String> {
@@ -900,6 +929,9 @@ impl State {
 
     /// 当前可导出的正文：优先内存里尚未写盘的编辑器内容
     pub fn export_mem_body(&self) -> Option<(&str, &str)> {
+        if self.trash_view {
+            return None;
+        }
         self.open_file.as_deref().map(|f| (f, self.body.as_str()))
     }
 }
